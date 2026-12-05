@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows x64 (MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the exact version, components and target.
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      # GPUI precompiles its HLSL shaders with the Windows SDK's fxc.exe in
+      # every profile (see the dev profile overrides in Cargo.toml).
+      - name: Locate fxc.exe
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (-not $fxc) { throw 'fxc.exe not found' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Includes real ConPTY + PowerShell/cmd integration tests (headless).
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # The script locates fxc.exe (Windows SDK) for GPUI's shader precompile.
+      - name: Release build
+        shell: pwsh
+        run: .\scripts\build.ps1 -Release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: terminal-windows-x64-unpackaged
+          path: target/release/terminal.exe

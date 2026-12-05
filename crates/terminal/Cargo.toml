@@ -1,0 +1,16 @@
+[package]
+name = "terminal-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+libghostty-vt.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+crossbeam-channel.workspace = true
+base64.workspace = true
+terminal-pty = { path = "../pty" }

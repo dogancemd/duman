@@ -1,0 +1,37 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.0.1"
+license = "MIT OR Apache-2.0"
+rust-version = "1.96"
+publish = false
+
+[workspace.dependencies]
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "f48321cb8444223098ab8b9a0d54cb4d529def88" }
+portable-pty = "=0.9.0"
+gpui = "=0.2.2"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+crossbeam-channel = "0.5"
+async-channel = "2"
+base64 = "0.22"
+unicode-width = "0.2"
+unicode-segmentation = "1.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# GPUI's debug-assertion code paths enable the DirectX debug layer (and log
+# HRESULT 0x887A002D when the optional "Graphics Tools" feature is missing)
+# and compile shaders at runtime from the cargo registry path. Build GPUI
+# like a release build instead. Its build script checks the same cfg to
+# precompile shaders with fxc.exe, so build scripts need it off as well.
+[profile.dev.package.gpui]
+debug-assertions = false
+
+[profile.dev.build-override]
+debug-assertions = false

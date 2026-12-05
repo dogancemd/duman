@@ -13,6 +13,7 @@ mod panes;
 mod scrollbar;
 mod settings;
 mod settings_view;
+mod startup;
 mod theme;
 mod view;
 mod wallpaper;
@@ -25,6 +26,7 @@ use gpui::{
 use crate::workspace::Workspace;
 
 fn main() {
+    startup::begin();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -34,6 +36,7 @@ fn main() {
         .init();
 
     Application::new().run(|cx: &mut App| {
+        startup::mark(startup::Mark::AppReady);
         cx.set_global(settings::Settings::load());
         wallpaper::Wallpaper::init(cx);
         let bounds = Bounds::centered(None, size(px(960.), px(600.)), cx);
@@ -47,7 +50,10 @@ fn main() {
                 ..Default::default()
             },
             // The workspace focuses its first tab.
-            |window, cx| cx.new(|cx| Workspace::new(window, cx)),
+            |window, cx| {
+                startup::mark(startup::Mark::WindowOpen);
+                cx.new(|cx| Workspace::new(window, cx))
+            },
         )
         .expect("failed to open window");
         cx.on_window_closed(|cx| {

@@ -560,6 +560,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        crate::startup::mark(crate::startup::Mark::FirstFrame);
         let focus = self.view.read(cx).focus_handle_ref().clone();
         window.handle_input(
             &focus,

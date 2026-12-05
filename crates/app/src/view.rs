@@ -268,6 +268,7 @@ impl TerminalView {
             let _ = tx.try_send(());
         });
 
+        crate::startup::mark(crate::startup::Mark::ShellSpawn);
         let mut spawn = resolve_default_shell();
         spawn.cwd = self.start_cwd.clone().filter(|d| d.is_dir());
         tracing::info!(program = %spawn.program.display(), "starting default shell");
@@ -418,6 +419,10 @@ impl TerminalView {
                 .as_ref()
                 .is_none_or(|s| s.generation != snap.generation)
         {
+            crate::startup::mark(crate::startup::Mark::FirstOutput);
+            if snap.modes.shell_prompt {
+                crate::startup::mark(crate::startup::Mark::FirstPrompt);
+            }
             if !snap.modes.shell_prompt {
                 self.prompt_anchor = None;
                 // A command is running: it may define or remove commands or

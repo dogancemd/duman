@@ -1,4 +1,4 @@
-//! Embeds the app icon (assets/terminal.ico) in terminal.exe on Windows.
+//! Embeds the app icon (assets/terminal.ico) in duman.exe on Windows.
 //! Regenerate the icon from the logo with `scripts\make-icon.ps1`.
 
 fn main() {

@@ -46,8 +46,8 @@ crates/pty       terminal-pty   ConPTY spawn, blocking reader/writer threads,
 crates/terminal  terminal-core  Ghostty adapter (Engine, !Send), owned
                                 RenderSnapshot, SessionHandle + worker thread.
                                 No GPUI dependency.
-crates/app       terminal-app   GPUI window, TerminalView, custom
-                                TerminalElement, key/IME routing. Binary: terminal.exe
+crates/app       duman          GPUI window, TerminalView, custom
+                                TerminalElement, key/IME routing. Binary: duman.exe
 ```
 
 - The session worker thread creates **and** owns the Ghostty engine and the
@@ -70,7 +70,7 @@ crates/app       terminal-app   GPUI window, TerminalView, custom
   resize, flood of ~1.6 MB, exit code, missing executable), 5 unit tests —
   all pass.
 - `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check`: clean.
-- `terminal.exe` launched: GPUI created a D3D11.1 device, resolved
+- `duman.exe` launched: GPUI created a D3D11.1 device, resolved
   Cascadia Mono, computed a 118×32 grid from the 960×600 window, resized
   the session to match, and painted the PowerShell prompt (debug frame log:
   1 glyph run, cursor at column 19 = `PS C:\Users\dogan> `). Idle redraws

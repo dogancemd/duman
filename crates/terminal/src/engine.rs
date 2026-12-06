@@ -203,7 +203,7 @@ impl effect::OnSize for Effects {
 
 impl effect::OnXtversion for Effects {
     fn on_xtversion<'t>(&mut self, _t: &'t Terminal<'_>) -> Option<&'t [u8]> {
-        Some(concat!("terminal ", env!("CARGO_PKG_VERSION")).as_bytes())
+        Some(concat!("duman ", env!("CARGO_PKG_VERSION")).as_bytes())
     }
 }
 

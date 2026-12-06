@@ -1,5 +1,5 @@
 [package]
-name = "terminal-app"
+name = "duman"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "terminal"
+name = "duman"
 path = "src/main.rs"
 
 [build-dependencies]

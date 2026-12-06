@@ -1414,6 +1414,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7454e41ff9012c00d53cf7f475c5e3afa3b91b7c90568495495e8d9bf47a1055"
 
 [[package]]
+name = "duman"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-channel 2.5.0",
+ "embed-resource",
+ "gpui",
+ "image",
+ "serde",
+ "serde_json",
+ "terminal-core",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5456,24 +5474,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
-]
-
-[[package]]
-name = "terminal-app"
-version = "0.0.1"
-dependencies = [
- "anyhow",
- "async-channel 2.5.0",
- "embed-resource",
- "gpui",
- "image",
- "serde",
- "serde_json",
- "terminal-core",
- "tracing",
- "tracing-subscriber",
- "unicode-segmentation",
- "unicode-width",
 ]
 
 [[package]]

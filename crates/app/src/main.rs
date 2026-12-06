@@ -44,7 +44,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("terminal".into()),
+                    title: Some("duman".into()),
                     ..Default::default()
                 }),
                 ..Default::default()

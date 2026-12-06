@@ -3,8 +3,8 @@
 Run on a real Windows desktop session. Record date, Windows build, GPU,
 display scale and results in the table at the bottom.
 
-1. Build: `.\scripts\build.ps1` (or `cargo build -p terminal-app`).
-2. Launch: `.\target\debug\terminal.exe` (logs go to the console; set
+1. Build: `.\scripts\build.ps1` (or `cargo build -p duman`).
+2. Launch: `.\target\debug\duman.exe` (logs go to the console; set
    `RUST_LOG=info,terminal=debug` for per-frame logs).
 3. Expect a window titled **terminal** showing the PowerShell 7 prompt
    (Windows PowerShell if `pwsh.exe` is not installed), with a block cursor.

@@ -1,5 +1,5 @@
 //! User settings: an app-wide GPUI global, persisted as JSON in
-//! `%APPDATA%\terminal\settings.json`. Views observe the global and apply
+//! `%APPDATA%\duman\settings.json`. Views observe the global and apply
 //! changes live; a few settings (shell options) apply to new tabs only.
 
 use std::path::PathBuf;
@@ -133,14 +133,26 @@ pub fn clamp_sidebar_width(width: f32) -> f32 {
 impl Settings {
     pub fn path() -> Option<PathBuf> {
         let base = std::env::var_os("APPDATA")?;
+        Some(PathBuf::from(base).join("duman").join("settings.json"))
+    }
+
+    /// Where settings lived before the app was named duman. Read only when
+    /// the new file does not exist yet; the next save writes the new path.
+    fn legacy_path() -> Option<PathBuf> {
+        let base = std::env::var_os("APPDATA")?;
         Some(PathBuf::from(base).join("terminal").join("settings.json"))
     }
 
     /// Settings from disk; defaults when the file is missing or invalid.
     pub fn load() -> Self {
-        let Some(path) = Self::path() else {
+        let Some(mut path) = Self::path() else {
             return Self::default();
         };
+        if !path.exists()
+            && let Some(old) = Self::legacy_path().filter(|p| p.exists())
+        {
+            path = old;
+        }
         match std::fs::read_to_string(&path) {
             Ok(text) => Self::parse(&text).unwrap_or_else(|e| {
                 tracing::warn!(path = %path.display(), "invalid settings file, using defaults: {e}");

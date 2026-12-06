@@ -1,6 +1,6 @@
-# terminal (working name)
+# duman
 
-<img src="Terminal_logo.png" alt="terminal logo" width="96">
+<img src="Terminal_logo.png" alt="duman logo" width="96">
 
 A native, GPU-accelerated terminal emulator for Windows x64, built in Rust on
 [`libghostty-vt`](https://github.com/ghostty-org/ghostty) (terminal
@@ -34,7 +34,7 @@ limitations.
 ```
 
 ```powershell
-.\target\debug\terminal.exe
+.\target\debug\duman.exe
 ```
 
 Release build (GUI subsystem, no console window):
@@ -45,7 +45,7 @@ Release build (GUI subsystem, no console window):
 
 Manual equivalent: put `zig` 0.17 on `PATH`, set `GPUI_FXC_PATH` to an
 x64 `fxc.exe` (unless the SDK is 10.0.26100.0), then
-`cargo build -p terminal-app`.
+`cargo build -p duman`.
 
 ## Checks
 
@@ -65,7 +65,7 @@ Interactive smoke test: [docs/smoke-test.md](docs/smoke-test.md).
 ```
 crates/pty       ConPTY spawn and blocking I/O threads (no UI, no Ghostty)
 crates/terminal  Ghostty adapter, owned render snapshots, session worker (no UI)
-crates/app       GPUI window, terminal view/element, input routing -> terminal.exe
+crates/app       GPUI window, terminal view/element, input routing -> duman.exe
 docs/            ADRs and test procedures
 scripts/         setup / build helpers
 ```
@@ -149,7 +149,7 @@ pane's shell exits, the pane closes and its neighbour takes the space.
 ## Settings
 
 Settings open in place of the terminal and take effect as you click; there
-is no Apply button. They are saved to `%APPDATA%\terminal\settings.json`
+is no Apply button. They are saved to `%APPDATA%\duman\settings.json`
 (the page has a button that opens it). Unknown keys are ignored and missing
 ones take their defaults; if the file is not valid JSON, the defaults are
 used and the next change overwrites it.

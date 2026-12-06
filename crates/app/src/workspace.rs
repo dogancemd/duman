@@ -324,7 +324,6 @@ impl Workspace {
         };
         let view = view.read(cx);
         window.focus(view.focus_handle_ref());
-        window.set_window_title(&view.label());
         self.active = index;
         self.settings = None;
         self.context_menu = None;
@@ -414,14 +413,11 @@ impl Workspace {
     }
 
     /// A pane's terminal got focus (click or keyboard navigation).
-    fn pane_focused(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+    fn pane_focused(&mut self, id: PaneId, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.pane(id).is_some()) else {
             return;
         };
         tab.focused = id;
-        if let Some(view) = tab.focused_view() {
-            window.set_window_title(&view.read(cx).label());
-        }
         cx.notify();
     }
 
@@ -464,7 +460,6 @@ impl Workspace {
         if let Some(page) = &self.settings {
             window.focus(page.view.read(cx).focus_handle_ref());
         }
-        window.set_window_title("Settings");
         cx.notify();
     }
 
@@ -489,10 +484,8 @@ impl Workspace {
         };
         match event {
             TerminalViewEvent::TitleChanged => {
-                if index == self.active && self.tabs[index].focused == id && self.settings.is_none()
-                {
-                    window.set_window_title(&view.read(cx).label());
-                }
+                // Only tab labels follow the shell; the window title stays
+                // "duman".
                 cx.notify();
             }
             TerminalViewEvent::Exited => self.close_pane(index, id, window, cx),

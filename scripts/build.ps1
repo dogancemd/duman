@@ -1,5 +1,5 @@
 # Build (and optionally test) the workspace on Windows x64.
-#   .\scripts\build.ps1            # debug build of terminal.exe
+#   .\scripts\build.ps1            # debug build of duman.exe
 #   .\scripts\build.ps1 -Release   # release build
 #   .\scripts\build.ps1 -Check     # fmt, clippy, tests
 param([switch]$Release, [switch]$Check)
@@ -31,8 +31,8 @@ if ($Check) {
 }
 
 if ($Release) {
-    cargo build -p terminal-app --release
+    cargo build -p duman --release
 } else {
-    cargo build -p terminal-app
+    cargo build -p duman
 }
 exit $LASTEXITCODE

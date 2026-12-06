@@ -1,6 +1,6 @@
 # duman
 
-<img src="Terminal_logo.png" alt="duman logo" width="96">
+<img src="duman.png" alt="duman logo" width="96">
 
 A native, GPU-accelerated terminal emulator for Windows x64, built in Rust on
 [`libghostty-vt`](https://github.com/ghostty-org/ghostty) (terminal

@@ -1,10 +1,11 @@
-# Turn the logo PNG into the app's Windows icon (crates\app\assets\terminal.ico).
-#   .\scripts\make-icon.ps1                      # from Terminal_logo.png
+# Turn the logo PNG into the app's Windows icon (crates\app\assets\duman.ico).
+#   .\scripts\make-icon.ps1                      # from duman.png
 #   .\scripts\make-icon.ps1 -Source other.png
-# The logo is cropped to its artwork, its light background made transparent
-# (edge pixels keep partial alpha so rounded corners stay smooth), centered
-# on a square and stored at the sizes Windows asks for.
-param([string]$Source = 'Terminal_logo.png')
+# The logo is cropped to its artwork, centered on a square and stored at the
+# sizes Windows asks for. A PNG with transparency keeps its own alpha; an
+# opaque one has its light background made transparent (edge pixels keep
+# partial alpha so rounded corners stay smooth).
+param([string]$Source = 'duman.png')
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
@@ -66,10 +67,12 @@ public static class IconMaker {
     static Bitmap Square(Bitmap src) {
         int w = src.Width, h = src.Height;
         var px = Pixels(src);
+        bool hasAlpha = false;
+        foreach (int p in px) if ((p >> 24 & 255) < 255) { hasAlpha = true; break; }
         int x0 = w, y0 = h, x1 = -1, y1 = -1;
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)
-                if (!IsBackground(px[y * w + x])) {
+                if (hasAlpha ? (px[y * w + x] >> 24 & 255) != 0 : !IsBackground(px[y * w + x])) {
                     if (x < x0) x0 = x; if (x > x1) x1 = x;
                     if (y < y0) y0 = y; if (y > y1) y1 = y;
                 }
@@ -84,7 +87,9 @@ public static class IconMaker {
                 int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
                 int max = Math.Max(r, Math.Max(g, b)), min = Math.Min(r, Math.Min(g, b));
                 int argb;
-                if (max - min < 12) {
+                if (hasAlpha) {
+                    argb = p;
+                } else if (max - min < 12) {
                     // Gray: a blend of the black body and the white page.
                     int a = 255 - (r + g + b) / 3;
                     argb = a < 8 ? 0 : (a << 24);
@@ -119,7 +124,7 @@ public static class IconMaker {
 }
 '@
 
-$out = 'crates\app\assets\terminal.ico'
+$out = 'crates\app\assets\duman.ico'
 New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
 [IconMaker]::Make((Resolve-Path $Source).Path, (Join-Path $PWD $out), [int[]](16, 20, 24, 32, 40, 48, 64, 128, 256))
 Write-Host "wrote $out ($((Get-Item $out).Length) bytes)"

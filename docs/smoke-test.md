@@ -114,9 +114,14 @@ Settings and vertical tabs:
     and releasing outside the window → the sidebar follows and stops at
     120/600 px (and always leaves the terminal room); the terminal reflows.
     Double-click the edge → back to 210 px.
-45. Ctrl+B hides the sidebar (terminal widens) and shows it again with the
-    same width. In the Horizontal layout, Ctrl+B reaches the shell (e.g.
-    `bash` in WSL moves the cursor left; tmux prefix works).
+45. The expanded sidebar ends with a `« Collapse` row at the very bottom.
+    It (or Ctrl+B) collapses the sidebar to a narrow rail (terminal widens):
+    one button per tab numbered 1, 2, 3…, the active one highlighted with a
+    blue edge, hovering shows the tab name. The bottom row turns into `»` in
+    the same spot; it (or Ctrl+B) expands the sidebar again at the same
+    width. Middle click closes a tab in the strip, the sidebar and the rail;
+    `+` and the gear work in both. In the Horizontal layout, Ctrl+B reaches
+    the shell (e.g. `bash` in WSL moves the cursor left; tmux prefix works).
 46. Quit and restart → the choices are kept (including sidebar width and
     visibility). `Open settings file` opens the
     JSON in the default editor.

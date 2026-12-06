@@ -742,7 +742,7 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap_2()
-            .child(segmented([(true, "Shown"), (false, "Hidden")].map(
+            .child(segmented([(true, "Expanded"), (false, "Collapsed")].map(
                 |(value, label)| {
                     choice(
                         ("sidebar", value as usize),
@@ -1017,7 +1017,7 @@ impl SettingsView {
         } + "Programs like editors can still choose their own.";
 
         let sidebar_help = match s.keybindings.label(Action::ToggleSidebar) {
-            Some(key) => format!("{key} shows or hides it. "),
+            Some(key) => format!("{key} collapses it to a rail of numbered tabs or expands it. "),
             None => String::new(),
         } + "Drag its right edge to resize; double-click the edge to reset.";
 

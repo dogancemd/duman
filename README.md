@@ -132,7 +132,7 @@ quits.
 | Ctrl+1 … Ctrl+8, Ctrl+9 | Go to tab 1–8, last tab |
 | Click a tab | Switch to it |
 | Ctrl+, or the gear button | Open / close settings (Esc also closes) |
-| Ctrl+B | Show / hide the tab sidebar (vertical layout only; otherwise Ctrl+B goes to the shell) |
+| Ctrl+B | Collapse the tab sidebar to a narrow rail of numbered tab buttons, or expand it again (vertical layout only; otherwise Ctrl+B goes to the shell) |
 | Drag the sidebar's right edge | Resize the sidebar; double-click the edge to reset |
 
 These are the default keys; every shortcut can be changed (see
@@ -157,7 +157,7 @@ used and the next change overwrites it.
 | Setting | Key | Values | Applies |
 |---|---|---|---|
 | Tab layout | `tab_layout` | `"horizontal"` (strip on top), `"vertical"` (sidebar on the left) | Immediately |
-| Tab sidebar | `sidebar_visible` | `true` / `false` (Ctrl+B) | Immediately |
+| Tab sidebar | `sidebar_visible` | `true` (full) / `false` (collapsed to a rail; Ctrl+B) | Immediately |
 | Sidebar width | `sidebar_width` | 120–600 (drag the edge) | Immediately |
 | New tabs open in | `new_tab_directory` | `"current"` (the tab you opened it from), `"home"` | Next new tab |
 | Font | `font_family` | An installed family, or `null` for the first of Cascadia Mono, Consolas, Courier New | Immediately |

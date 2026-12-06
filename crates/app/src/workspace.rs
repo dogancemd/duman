@@ -17,10 +17,10 @@ use crate::theme;
 use crate::view::{TerminalView, TerminalViewEvent};
 use crate::wallpaper::{self, Wallpaper};
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, CursorStyle, Div, Entity, Hsla, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    ScrollWheelEvent, Stateful, Subscription, Window, anchored, canvas, div, prelude::*, px,
-    relative,
+    AnyElement, AnyView, App, Bounds, ClickEvent, Context, CursorStyle, Div, ElementId, Entity,
+    Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, Render, ScrollWheelEvent, SharedString, Stateful, Subscription, Window,
+    anchored, canvas, div, prelude::*, px, relative,
 };
 
 const TAB_BAR_HEIGHT: f32 = 34.;
@@ -30,6 +30,9 @@ const TAB_MAX_WIDTH: f32 = 220.;
 const MIN_CONTENT_WIDTH: f32 = 200.;
 const RESIZE_HANDLE_WIDTH: f32 = 6.;
 const SIDEBAR_ROW_HEIGHT: f32 = 30.;
+/// Width of the collapsed sidebar (Ctrl+B): one numbered button per tab.
+const RAIL_WIDTH: f32 = 44.;
+const RAIL_BUTTON_SIZE: f32 = 32.;
 const GEAR: &str = "\u{2699}";
 /// Split panes keep at least this much room when a divider is dragged.
 const MIN_PANE_SIZE: f32 = 80.;
@@ -834,6 +837,23 @@ impl Workspace {
             }),
             cx,
         );
+        // Same place as the rail's `»`, so the toggle does not move.
+        let collapse_tip: SharedString =
+            match Settings::get(cx).keybindings.label(Action::ToggleSidebar) {
+                Some(key) => format!("Collapse sidebar ({key})").into(),
+                None => "Collapse sidebar".into(),
+            };
+        let collapse = footer_row(
+            "sidebar-collapse",
+            "\u{00AB}",
+            "Collapse",
+            false,
+            Box::new(|this: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+                this.run(Command::ToggleSidebar, w, cx)
+            }),
+            cx,
+        )
+        .tooltip(move |_, cx| Tooltip::view(collapse_tip.clone(), cx));
         // Drag the right edge to resize; double-click it to reset.
         let dragging = self.sidebar_drag.is_some();
         let handle = div()
@@ -901,9 +921,148 @@ impl Workspace {
                     .border_t_1()
                     .border_color(theme::border())
                     .child(new_tab)
-                    .child(settings),
+                    .child(settings)
+                    .child(collapse),
             )
             .child(handle)
+    }
+
+    /// The collapsed sidebar: each tab as a numbered button (the number
+    /// Ctrl+1…9 selects it) with its name as a tooltip, the active one
+    /// marked; new tab, settings and expand at the bottom.
+    fn render_tab_rail(&self, cx: &mut Context<Self>) -> Div {
+        let showing_tab = self.settings.is_none();
+        let rail_button = |id: ElementId, label: SharedString, tip: SharedString| {
+            div()
+                .id(id)
+                .flex_shrink_0()
+                .size(px(RAIL_BUTTON_SIZE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .tooltip(move |_, cx| Tooltip::view(tip.clone(), cx))
+                .child(label)
+        };
+        let tabs: Vec<_> = (0..self.tabs.len())
+            .map(|i| {
+                let active = i == self.active;
+                let name = self.tabs[i]
+                    .focused_view()
+                    .map(|v| v.read(cx).label())
+                    .unwrap_or_default();
+                let number = if i < 9 {
+                    format!("{}", i + 1)
+                } else {
+                    "·".into()
+                };
+                rail_button(("rail-tab", i).into(), number.into(), name.into())
+                    .border_l_2()
+                    .when(active, |d| {
+                        d.bg(theme::pressed())
+                            .text_color(theme::text())
+                            .border_color(if showing_tab {
+                                theme::accent()
+                            } else {
+                                theme::pressed()
+                            })
+                    })
+                    .when(!active, |d| {
+                        d.border_color(theme::chrome_bg())
+                            .text_color(theme::text_muted())
+                            .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            this.activate(i, window, cx)
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            this.close_tab(i, window, cx)
+                        }),
+                    )
+            })
+            .collect();
+        // Tooltips name the current shortcut (key bindings are configurable).
+        let keys = &Settings::get(cx).keybindings;
+        let tip = |text: &str, action: Action| match keys.label(action) {
+            Some(key) => format!("{text} ({key})"),
+            None => text.to_owned(),
+        };
+        let expand_tip = tip("Show tabs", Action::ToggleSidebar);
+        let new_tab_tip = tip("New tab", Action::NewTab);
+        let settings_tip = tip("Settings", Action::ToggleSettings);
+        let tool = |id: &'static str, icon: &'static str, tip: String, selected: bool| {
+            rail_button(id.into(), icon.into(), tip.into())
+                .font_family(theme::SYMBOL_FONT)
+                .text_color(if selected {
+                    theme::text()
+                } else {
+                    theme::text_muted()
+                })
+                .when(selected, |d| d.bg(theme::pressed()))
+                .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+        };
+        let expand = tool("rail-expand", "\u{00BB}", expand_tip, false).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                this.run(Command::ToggleSidebar, window, cx)
+            }),
+        );
+        let new_tab = tool("rail-new-tab", "+", new_tab_tip, false)
+            .text_size(px(16.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| this.open_tab(window, cx)),
+            );
+        let settings = tool("rail-settings", GEAR, settings_tip, self.settings.is_some())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    this.run(Command::ToggleSettings, window, cx)
+                }),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .flex_shrink_0()
+            .w(px(RAIL_WIDTH))
+            .h_full()
+            .bg(theme::chrome_bg())
+            .border_r_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .id("rail-tab-list")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_0p5()
+                    .py_1()
+                    .children(tabs),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_0p5()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .child(new_tab)
+                    .child(settings)
+                    .child(expand),
+            )
     }
 
     /// Sidebar width for this frame: the live drag, else the setting,
@@ -1267,6 +1426,30 @@ impl Workspace {
     }
 }
 
+/// Hover text for the tab rail's buttons.
+struct Tooltip(SharedString);
+
+impl Tooltip {
+    fn view(text: SharedString, cx: &mut App) -> AnyView {
+        cx.new(|_| Self(text)).into()
+    }
+}
+
+impl Render for Tooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::surface())
+            .text_size(px(12.))
+            .text_color(theme::text())
+            .child(self.0.clone())
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let terminal_bg = self
@@ -1300,7 +1483,10 @@ impl Render for Workspace {
                         d.child(self.drag_overlay(cx))
                     })
             }
-            TabLayout::Vertical => root.flex_row().child(content),
+            TabLayout::Vertical => root
+                .flex_row()
+                .child(self.render_tab_rail(cx))
+                .child(content),
         };
         let split_axis = self.split_drag.as_ref().map(|s| s.divider.axis);
         root.when_some(split_axis, |d, axis| {

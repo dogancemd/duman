@@ -53,7 +53,8 @@ quits.
 
 | Input | Action |
 |---|---|
-| Ctrl+Shift+T, `+` button | New tab |
+| Ctrl+Shift+T, `+` button | New tab with the default shell |
+| Ctrl+Shift+Space, `▾` next to `+`, right-click `+` | Menu of shells: click one, or use Up/Down + Enter, or press its digit 1–9 |
 | Ctrl+Shift+W | Close the focused pane (the tab, if it has one pane) |
 | `×` on a tab, middle click on a tab | Close the tab with all its panes |
 | Ctrl+Shift+D / Ctrl+Shift+E | Split the focused pane right / down |
@@ -78,6 +79,61 @@ A tab can be split into panes, each running its own shell (like Warp).
 A new pane starts where the focused one is (per *New tabs open in*), the
 tab shows the focused pane's title, and unfocused panes are dimmed. When a
 pane's shell exits, the pane closes and its neighbour takes the space.
+A split runs the same shell as the pane it splits.
+
+### Profiles
+
+A profile is a shell plus how its tabs look. *Settings → Profiles* lists
+them on the left:
+
+- **Defaults**: font, font size, cursor, color palette and wallpaper (with
+  tint and blur) for every profile that does not set its own.
+- **One entry per profile**: its name, its shell (**PowerShell** 7,
+  **Windows PowerShell**, **Command Prompt**, **WSL** with a choice of
+  distribution, or **Custom** with a command and arguments), a starting
+  folder, and the same appearance settings as Defaults. Each appearance
+  setting has a *Default* choice that follows Defaults. *Make default*
+  sets the profile Ctrl+Shift+T and `+` open; *Move up/down* sets its place
+  (and digit) in the new-tab menu; *Duplicate* and *Delete* do what they say.
+- **+ New profile** adds one.
+
+Appearance changes apply to open tabs at once; the shell, name and folder
+apply to new tabs (a split runs the pane's profile as it is now). Text
+boxes save on Enter or when you click elsewhere; Esc undoes the edit.
+
+Until you change a profile, the list is built from the shells found on
+this PC: PowerShell 7, Windows PowerShell, Command Prompt and each
+installed WSL distribution (read from the registry; Docker Desktop's
+internal distributions are left out), so newly installed ones appear by
+themselves. The first change saves the list, and from then on it is yours.
+
+- The input editor works in PowerShell tabs only. Command Prompt and WSL
+  tabs take keys directly, as in any other terminal.
+- WSL tabs start in the Linux home directory, or, when *New tabs open in*
+  is *Current tab's folder*, in the Windows folder of the tab they came
+  from (as `/mnt/c/...`).
+- When the panes of a tab show the same wallpaper, it spans them; when
+  their profiles have different ones, each pane shows its own.
+
+In `settings.json` the defaults stay at the top level (`font_size`,
+`color_palette`, ...), and profiles look like this:
+
+```json
+"default_profile": "ubuntu",
+"profiles": [
+  { "id": "ubuntu", "name": "Ubuntu", "shell": { "type": "wsl", "distribution": "Ubuntu" },
+    "appearance": { "color_palette": "dracula", "background_image": "none" } },
+  { "id": "cmd", "name": "Command Prompt", "shell": { "type": "cmd" },
+    "appearance": { "font_size": 16, "cursor_style": "bar" } },
+  { "id": "git-bash", "name": "Git Bash", "directory": "~\\src",
+    "shell": { "type": "custom", "command": "C:\\Program Files\\Git\\bin\\bash.exe", "args": ["-i", "-l"] } }
+]
+```
+
+Shell types are `powershell`, `windows_powershell`, `cmd`, `wsl` (optional
+`distribution`) and `custom`. `background_image` in a profile is `"none"`
+or `{ "image": "C:\\path\\to\\picture.jpg" }`. `id` is filled in when
+missing; `default_profile` takes an id or a name.
 
 ## Settings
 
@@ -92,9 +148,11 @@ used and the next change overwrites it.
 | Tab layout | `tab_layout` | `"horizontal"` (strip on top), `"vertical"` (sidebar on the left) | Immediately |
 | Tab sidebar | `sidebar_visible` | `true` (full) / `false` (collapsed to a rail; Ctrl+B) | Immediately |
 | Sidebar width | `sidebar_width` | 120–600 (drag the edge) | Immediately |
+| Default profile | `default_profile` | A profile id or name (see [Profiles](#profiles)), or `null` for the first one | Next new tab |
+| Profiles | `profiles` | See [Profiles](#profiles); empty = the shells found on this PC | Appearance immediately, shell next new tab |
 | New tabs open in | `new_tab_directory` | `"current"` (the tab you opened it from), `"home"` | Next new tab |
-| Font | `font_family` | An installed family, or `null` for the first of Cascadia Mono, Consolas, Courier New | Immediately |
-| Font size | `font_size` | 8–32 | Immediately |
+| Font (Defaults) | `font_family` | An installed family, or `null` for the first of Cascadia Mono, Consolas, Courier New | Immediately |
+| Font size (Defaults) | `font_size` | 8–32 | Immediately |
 | Input editor | `input_editor` | `true` / `false` (`TERMINAL_INPUT_EDITOR=0` still turns it off) | New tabs |
 | Scrollback | `scrollback_lines` | 1,000–100,000 | New tabs |
 | Shortcuts | `keybindings` | Changed shortcuts only (see below) | Immediately |

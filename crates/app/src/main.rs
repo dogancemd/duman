@@ -4,16 +4,19 @@
 // Release builds are GUI-subsystem apps (no console window).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod appearance;
 mod editor;
 mod element;
 mod keybindings;
 mod keys;
 mod palette;
 mod panes;
+mod profiles;
 mod scrollbar;
 mod settings;
 mod settings_view;
 mod startup;
+mod text_field;
 mod theme;
 mod view;
 mod wallpaper;

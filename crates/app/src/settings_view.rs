@@ -3,26 +3,37 @@
 //! the views; there is no Apply button.
 
 use std::cell::Cell;
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, Context, CursorStyle, DispatchPhase, Div, ElementId, EventEmitter, FocusHandle,
-    Focusable, FontWeight, HitboxBehavior, Hsla, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Render, SharedString,
-    Stateful, Subscription, Window, canvas, div, point, prelude::*, px, relative, size,
+    App, Bounds, Context, CursorStyle, DispatchPhase, Div, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, HitboxBehavior, Hsla, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Render,
+    RenderImage, SharedString, Stateful, Subscription, Window, canvas, div, point, prelude::*, px,
+    relative, size,
 };
 use terminal_core::ColorScheme;
 
+use crate::appearance::{
+    Appearance, AppearanceOverrides, BackgroundImage, DEFAULT_BACKGROUND_TINT, DEFAULT_FONT_SIZE,
+    MAX_BACKGROUND_BLUR, MAX_FONT_SIZE, MIN_FONT_SIZE,
+};
 use crate::element::rgb_to_hsla;
 use crate::keybindings::{Action, Group, KeyChord};
 use crate::palette::ColorPalette;
-use crate::settings::{
-    DEFAULT_BACKGROUND_TINT, DEFAULT_SIDEBAR_WIDTH, MAX_BACKGROUND_BLUR, MAX_FONT_SIZE,
-    MIN_FONT_SIZE, NewTabDirectory, Settings, TabLayout, TextCursorStyle,
+use crate::profiles::{
+    Profile, Shell, ShellKind, join_args, slug, split_args, unique_id, unique_name,
+    wsl_distributions,
 };
+use crate::settings::{
+    DEFAULT_SIDEBAR_WIDTH, NewTabDirectory, Settings, TabLayout, TextCursorStyle,
+};
+use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme;
 use crate::view::PREFERRED_FONTS;
-use crate::wallpaper::{self, Wallpaper};
+use crate::wallpaper::{self, Wallpaper, slot_for};
 
 /// Monospace families commonly installed on Windows or by developers.
 const KNOWN_MONOSPACE: &[&str] = &[
@@ -62,6 +73,7 @@ pub enum SettingsEvent {
 enum Page {
     #[default]
     General,
+    Profiles,
     Shortcuts,
 }
 
@@ -82,6 +94,11 @@ pub struct SettingsView {
     /// Waiting for the keys of a new shortcut for this action.
     recording: Option<Action>,
     notice: Option<Notice>,
+    /// Profiles tab: the entry being edited.
+    selected: Target,
+    fields: Option<ProfileFields>,
+    /// Shell kinds this PC has, found when the page opens.
+    installed: Vec<ShellKind>,
     _observe: [Subscription; 2],
 }
 
@@ -95,6 +112,12 @@ impl SettingsView {
             slider_drag: Rc::default(),
             recording: None,
             notice: None,
+            selected: Target::Defaults,
+            fields: None,
+            installed: ShellKind::ALL
+                .into_iter()
+                .filter(|k| k.installed())
+                .collect(),
             _observe: [
                 cx.observe_global::<Settings>(|_, cx| cx.notify()),
                 cx.observe_global::<Wallpaper>(|_, cx| cx.notify()),
@@ -424,7 +447,12 @@ fn labeled_slider(title: &'static str, value: String, slider: Div) -> Div {
 }
 
 /// A few lines of a shell session in `colors`, over the wallpaper.
-fn palette_preview(colors: &ColorScheme, font: SharedString, tint: f32, cx: &App) -> Div {
+fn palette_preview(
+    colors: &ColorScheme,
+    font: SharedString,
+    tint: f32,
+    wallpaper: Option<Arc<RenderImage>>,
+) -> Div {
     let c = |rgb| rgb_to_hsla(rgb);
     let (fg, bg) = (c(colors.foreground), c(colors.background));
     let [_, red, green, yellow, blue, magenta, cyan, ..] = colors.ansi.map(c);
@@ -442,7 +470,6 @@ fn palette_preview(colors: &ColorScheme, font: SharedString, tint: f32, cx: &App
     first.push(span("git status -sb", fg));
     let mut last = prompt();
     last.push(div().w(px(8.)).h(px(16.)).bg(c(colors.cursor)));
-    let wallpaper = Wallpaper::image(cx);
     div()
         .relative()
         .overflow_hidden()
@@ -482,7 +509,11 @@ fn palette_preview(colors: &ColorScheme, font: SharedString, tint: f32, cx: &App
         )
 }
 
-fn palette_card(palette: ColorPalette, selected: bool) -> Stateful<Div> {
+fn palette_card(
+    palette: ColorPalette,
+    selected: bool,
+    on_select: impl Fn(&mut App) + 'static,
+) -> Stateful<Div> {
     let colors = palette.colors();
     let c = |rgb| rgb_to_hsla(rgb);
     let dots = [1, 2, 4, 5].map(|i| div().size(px(8.)).rounded_full().bg(c(colors.ansi[i])));
@@ -501,7 +532,7 @@ fn palette_card(palette: ColorPalette, selected: bool) -> Stateful<Div> {
                 .hover(|s| s.bg(theme::hover()))
         })
         .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, _, cx| {
-            Settings::update(cx, |s| s.color_palette = palette)
+            on_select(cx)
         })
         .child(
             div()
@@ -532,7 +563,7 @@ fn palette_card(palette: ColorPalette, selected: bool) -> Stateful<Div> {
         )
 }
 
-fn choose_background_image(cx: &mut App) {
+fn choose_background_image(cx: &mut App, target: Target) {
     let picked = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
@@ -543,7 +574,11 @@ fn choose_background_image(cx: &mut App) {
         if let Ok(Ok(Some(paths))) = picked.await
             && let Some(path) = paths.into_iter().next()
         {
-            let _ = cx.update(|cx| Settings::update(cx, |s| s.background_image = Some(path)));
+            let _ = cx.update(|cx| {
+                update_appearance(cx, &target, &|o| {
+                    o.background_image = Some(BackgroundImage::Image(path.clone()))
+                })
+            });
         }
     })
     .detach();
@@ -779,30 +814,556 @@ impl SettingsView {
             }),
         );
 
-        let default_font = PREFERRED_FONTS
+        let editor = segmented([(true, "On"), (false, "Off")].map(|(value, label)| {
+            choice(
+                ("editor", value as usize),
+                label,
+                s.input_editor == value,
+                move |cx| Settings::update(cx, |s| s.input_editor = value),
+            )
+        }));
+
+        let scrollback = segmented(SCROLLBACK_CHOICES.iter().map(|&(value, label)| {
+            choice(
+                ("scrollback", value),
+                label,
+                s.scrollback_lines == value,
+                move |cx| Settings::update(cx, |s| s.scrollback_lines = value),
+            )
+        }));
+
+        let sidebar_help = match s.keybindings.label(Action::ToggleSidebar) {
+            Some(key) => format!("{key} collapses it to a rail of numbered tabs or expands it. "),
+            None => String::new(),
+        } + "Drag its right edge to resize; double-click the edge to reset.";
+
+        let to_profiles = button("open-profiles", "Open Profiles", |_| {}).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| this.set_page(Page::Profiles, cx)),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .child(section("Tabs"))
+            .child(row(
+                "Tab layout",
+                "Tabs in a strip above the terminal, or in a sidebar on the left.",
+                layout,
+            ))
+            .when(s.tab_layout == TabLayout::Vertical, |d| {
+                d.child(row("Tab sidebar", sidebar_help, sidebar))
+            })
+            .child(row(
+                "New tabs open in",
+                "Where a new tab's shell starts, unless its profile sets a folder.",
+                directory,
+            ))
+            .child(section("Shells and appearance"))
+            .child(row(
+                "Profiles",
+                "Shells (PowerShell, Command Prompt, WSL, ...) with their own font, \
+                 colors and wallpaper; Defaults sets the look of all of them.",
+                to_profiles,
+            ))
+            .child(section("Shell"))
+            .child(row(
+                "Input editor",
+                "Edit PowerShell commands with the mouse and selection. New PowerShell \
+                 tabs; Command Prompt and WSL tabs always take keys directly.",
+                editor,
+            ))
+            .child(row(
+                "Scrollback",
+                "Lines of history kept per tab. New tabs.",
+                scrollback,
+            ))
+    }
+
+    fn select(&mut self, target: Target, cx: &mut Context<Self>) {
+        if self.selected != target {
+            self.selected = target;
+            self.fields = None;
+            cx.notify();
+        }
+    }
+
+    /// Text boxes for the selected profile: made when it is selected, and
+    /// refreshed from the settings while the user is not typing in them.
+    fn ensure_fields(&mut self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
+        let Target::Profile(id) = &self.selected else {
+            self.fields = None;
+            return;
+        };
+        let Some(p) = s.profile(id) else {
+            self.selected = Target::Defaults;
+            self.fields = None;
+            return;
+        };
+        let (command, args) = p.shell.command_line();
+        let values = [
+            p.name.clone(),
+            command,
+            join_args(&args),
+            p.directory.clone().unwrap_or_default(),
+        ];
+        if let Some(fields) = &self.fields
+            && fields.id == *id
+        {
+            for (field, value) in fields.all().into_iter().zip(&values) {
+                if !field.read(cx).is_focused(window) {
+                    field.update(cx, |f, cx| f.set_text(value, cx));
+                }
+            }
+            return;
+        }
+        let id = id.clone();
+        let [name, command, args, directory] = values;
+        let mut field = |text: String, placeholder: &'static str, which: FieldKind| {
+            let entity = cx.new(|cx| TextField::new(text, placeholder, window, cx));
+            let id = id.clone();
+            let sub = cx.subscribe(&entity, move |_, _, e: &TextFieldEvent, cx| {
+                let TextFieldEvent::Commit(text) = e;
+                commit_field(cx, &id, which, text);
+            });
+            (entity, sub)
+        };
+        let (name, s1) = field(name, "Profile name", FieldKind::Name);
+        let (command, s2) = field(
+            command,
+            "Program, e.g. C:\\Program Files\\Git\\bin\\bash.exe",
+            FieldKind::Command,
+        );
+        let (args, s3) = field(args, "Arguments, e.g. -i -l", FieldKind::Args);
+        let (directory, s4) = field(
+            directory,
+            "Empty: as set under General (New tabs open in)",
+            FieldKind::Directory,
+        );
+        self.fields = Some(ProfileFields {
+            id,
+            name,
+            command,
+            args,
+            directory,
+            _subscriptions: [s1, s2, s3, s4],
+        });
+    }
+
+    fn add_profile(&mut self, cx: &mut Context<Self>) {
+        let kind = self.installed.first().copied().unwrap_or(ShellKind::Cmd);
+        let mut added = None;
+        Settings::update(cx, |s| {
+            let name = unique_name("New profile", s.all_profiles());
+            let id = unique_id(&slug(&name), |id| {
+                s.all_profiles().iter().any(|p| p.id == id)
+            });
+            s.profiles_mut()
+                .push(Profile::new(&id, &name, kind.shell(&Shell::Cmd)));
+            added = Some(id);
+        });
+        if let Some(id) = added {
+            self.select(Target::Profile(id), cx);
+        }
+    }
+
+    fn duplicate_profile(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mut added = None;
+        Settings::update(cx, |s| {
+            let Some(index) = s.all_profiles().iter().position(|p| p.id == id) else {
+                return;
+            };
+            let mut copy = s.all_profiles()[index].clone();
+            copy.name = unique_name(&format!("{} copy", copy.name), s.all_profiles());
+            copy.id = unique_id(&slug(&copy.name), |id| {
+                s.all_profiles().iter().any(|p| p.id == id)
+            });
+            added = Some(copy.id.clone());
+            s.profiles_mut().insert(index + 1, copy);
+        });
+        if let Some(id) = added {
+            self.select(Target::Profile(id), cx);
+        }
+    }
+
+    fn delete_profile(&mut self, id: &str, cx: &mut Context<Self>) {
+        Settings::update(cx, |s| {
+            if s.all_profiles().len() <= 1 {
+                return;
+            }
+            s.profiles_mut().retain(|p| p.id != id);
+            if s.default_profile.as_deref() == Some(id) {
+                s.default_profile = None;
+            }
+        });
+        self.select(Target::Defaults, cx);
+    }
+
+    /// The list on the left: Defaults, then every profile, then Add.
+    fn profile_list(&self, s: &Settings, cx: &mut Context<Self>) -> Div {
+        let default_id = s.default_profile().id;
+        let item = |id: ElementId, target: Target, title: SharedString, note: SharedString| {
+            let selected = self.selected == target;
+            div()
+                .id(id)
+                .flex()
+                .flex_col()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .border_l_2()
+                .when(selected, |d| {
+                    d.bg(theme::pressed())
+                        .border_color(theme::accent())
+                        .text_color(theme::text())
+                })
+                .when(!selected, |d| {
+                    d.border_color(theme::surface())
+                        .text_color(theme::text())
+                        .hover(|s| s.bg(theme::hover()))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.select(target.clone(), cx)
+                    }),
+                )
+                .child(div().truncate().child(title))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(note),
+                )
+        };
+        let defaults = item(
+            "profile-defaults".into(),
+            Target::Defaults,
+            "Defaults".into(),
+            "Look of every profile".into(),
+        );
+        let profiles: Vec<_> = s
+            .all_profiles()
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let mut note = shell_label(&p.shell);
+                if p.id == default_id {
+                    note.push_str(" \u{00B7} default");
+                }
+                item(
+                    ("profile-item", i).into(),
+                    Target::Profile(p.id.clone()),
+                    p.name.clone().into(),
+                    note.into(),
+                )
+            })
+            .collect();
+        let add = button("add-profile", "+ New profile", |_| {}).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| this.add_profile(cx)),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .w(px(200.))
+            .flex_shrink_0()
+            .child(defaults)
+            .child(div().h(px(1.)).my_1().bg(theme::border()))
+            .children(profiles)
+            .child(div().pt_2().child(add))
+    }
+
+    fn profiles_page(&self, s: &Settings, cx: &mut Context<Self>) -> Div {
+        let editor = match &self.selected {
+            Target::Defaults => div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .pt_2()
+                        .text_size(px(12.))
+                        .text_color(theme::text_muted())
+                        .child(
+                            "Every profile looks like this unless it changes a value \
+                             itself. Changes apply to open tabs right away.",
+                        ),
+                )
+                .child(self.appearance_editor(&Target::Defaults, s, cx)),
+            Target::Profile(id) => match s.profile(id) {
+                Some(p) => div()
+                    .flex()
+                    .flex_col()
+                    .child(self.profile_editor(p, s, cx))
+                    .child(self.appearance_editor(&self.selected, s, cx)),
+                None => div(),
+            },
+        };
+        div()
+            .flex()
+            .gap_6()
+            .pt_4()
+            .child(self.profile_list(s, cx))
+            .child(div().flex_1().min_w_0().child(editor))
+    }
+
+    /// Name, shell, folder and the profile's place in the menu.
+    fn profile_editor(&self, p: &Profile, s: &Settings, cx: &mut Context<Self>) -> Div {
+        let Some(fields) = self.fields.as_ref().filter(|f| f.id == p.id) else {
+            return div();
+        };
+        let id = p.id.clone();
+        let kind = p.shell.kind();
+
+        let shells = segmented(ShellKind::ALL.iter().enumerate().map(|(i, &k)| {
+            let available = self.installed.contains(&k) || k == kind;
+            let label = if available {
+                k.label().to_owned()
+            } else {
+                format!("{} (not found)", k.label())
+            };
+            let id = id.clone();
+            let pill = choice(("shell-kind", i), label, k == kind, move |cx| {
+                if available {
+                    let id = id.clone();
+                    Settings::update(cx, |s| {
+                        if let Some(p) = s.profile_mut(&id) {
+                            p.shell = k.shell(&p.shell);
+                        }
+                    })
+                }
+            });
+            if available { pill } else { pill.opacity(0.5) }
+        }));
+
+        let distros = match &p.shell {
+            Shell::Wsl { distribution } => {
+                let names = std::iter::once(None)
+                    .chain(wsl_distributions().iter().cloned().map(Some))
+                    .chain(
+                        // A distribution that is no longer installed.
+                        distribution
+                            .clone()
+                            .filter(|d| !wsl_distributions().contains(d))
+                            .map(Some),
+                    );
+                Some(segmented(names.enumerate().map(|(i, name)| {
+                    let label = name.clone().unwrap_or_else(|| "WSL's default".into());
+                    let selected = *distribution == name;
+                    let id = id.clone();
+                    choice(("distro", i), label, selected, move |cx| {
+                        let (id, name) = (id.clone(), name.clone());
+                        Settings::update(cx, |s| {
+                            if let Some(p) = s.profile_mut(&id) {
+                                p.shell = Shell::Wsl { distribution: name };
+                            }
+                        })
+                    })
+                })))
+            }
+            _ => None,
+        };
+
+        let custom = matches!(p.shell, Shell::Custom { .. });
+        let browse = {
+            let id = id.clone();
+            button("browse-command", "Browse…", move |cx| {
+                choose_program(cx, id.clone())
+            })
+        };
+        let is_default = s.default_profile().id == p.id;
+        let count = s.all_profiles().len();
+        let index = s
+            .all_profiles()
+            .iter()
+            .position(|q| q.id == p.id)
+            .unwrap_or(0);
+        let mover = |label: &'static str, elem: &'static str, to: usize, enabled: bool| {
+            let id = id.clone();
+            button(elem, label, move |cx| {
+                if enabled {
+                    let id = id.clone();
+                    Settings::update(cx, |s| {
+                        let list = s.profiles_mut();
+                        if let Some(from) = list.iter().position(|q| q.id == id) {
+                            let p = list.remove(from);
+                            list.insert(to.min(list.len()), p);
+                        }
+                    })
+                }
+            })
+            .when(!enabled, |d| d.opacity(0.4))
+        };
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(if is_default {
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_color(theme::text_muted())
+                    .child("Default for new tabs")
+                    .into_any_element()
+            } else {
+                let id = id.clone();
+                button("make-default", "Make default", move |cx| {
+                    let id = id.clone();
+                    Settings::update(cx, |s| s.default_profile = Some(id))
+                })
+                .into_any_element()
+            })
+            .child(mover(
+                "Move up",
+                "move-up",
+                index.saturating_sub(1),
+                index > 0,
+            ))
+            .child(mover(
+                "Move down",
+                "move-down",
+                index + 1,
+                index + 1 < count,
+            ))
+            .child({
+                let id = id.clone();
+                button("duplicate-profile", "Duplicate", |_| {}).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.duplicate_profile(&id, cx)
+                    }),
+                )
+            })
+            .when(count > 1, |d| {
+                let id = id.clone();
+                d.child(
+                    button("delete-profile", "Delete", |_| {})
+                        .text_color(gpui::rgb(0xff8a8a))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                this.delete_profile(&id, cx)
+                            }),
+                        ),
+                )
+            });
+
+        let field = |entity: &Entity<TextField>| div().w(px(300.)).child(entity.clone());
+        div()
+            .flex()
+            .flex_col()
+            .child(section("Profile"))
+            .child(row(
+                "Name",
+                "Shown in the new-tab menu. Enter saves it.",
+                field(&fields.name),
+            ))
+            .child(block(
+                "Shell",
+                "What the profile runs. The input editor works in PowerShell only.",
+                shells,
+            ))
+            .when_some(distros, |d, distros| {
+                d.child(block(
+                    "WSL distribution",
+                    "Installed distributions, found in the registry.",
+                    distros,
+                ))
+            })
+            .when(custom, |d| {
+                d.child(row(
+                    "Command",
+                    "A program on PATH or its full path.",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(field(&fields.command))
+                        .child(browse),
+                ))
+                .child(row(
+                    "Arguments",
+                    "Separated by spaces; quote one that contains spaces.",
+                    field(&fields.args),
+                ))
+            })
+            .child(row(
+                "Starting folder",
+                "~ is your home (the Linux one for WSL).",
+                field(&fields.directory),
+            ))
+            .child(
+                div()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(actions),
+            )
+    }
+
+    /// Font, cursor, colors and wallpaper of the defaults or of a profile.
+    /// A profile's value can be "Default", which follows the defaults.
+    fn appearance_editor(&self, target: &Target, s: &Settings, cx: &mut Context<Self>) -> Div {
+        let profile = match target {
+            Target::Profile(id) => s.profile(id),
+            Target::Defaults => None,
+        };
+        let is_profile = profile.is_some();
+        let o = match profile {
+            Some(p) => p.appearance.clone(),
+            None => s.appearance.as_overrides(),
+        };
+        let look = match profile {
+            Some(p) => s.appearance.with(&p.appearance),
+            None => s.appearance.clone(),
+        };
+        let base = &s.appearance;
+        let slot = match profile {
+            Some(p) => slot_for(s, &p.id),
+            None => None,
+        };
+        let set = |f: fn(&mut AppearanceOverrides)| setter(target, f);
+
+        // Font family.
+        let automatic = PREFERRED_FONTS
             .iter()
             .find(|p| self.fonts.iter().any(|f| f.eq_ignore_ascii_case(p)))
             .copied()
             .unwrap_or("Consolas");
-        let fonts = std::iter::once(
+        let first = if is_profile {
+            let base_font = base
+                .font_family
+                .clone()
+                .unwrap_or_else(|| automatic.to_owned());
             choice(
                 ("font", 0usize),
-                format!("Automatic ({default_font})"),
-                s.font_family.is_none(),
-                |cx| Settings::update(cx, |s| s.font_family = None),
+                format!("Default ({base_font})"),
+                o.font_family.is_none(),
+                set(|o| o.font_family = None),
             )
-            .font_family(default_font),
-        )
-        .chain(self.fonts.iter().enumerate().map(|(i, name)| {
-            let selected = s
+        } else {
+            choice(
+                ("font", 0usize),
+                format!("Automatic ({automatic})"),
+                o.font_family.is_none(),
+                set(|o| o.font_family = None),
+            )
+            .font_family(automatic)
+        };
+        let fonts = std::iter::once(first).chain(self.fonts.iter().enumerate().map(|(i, name)| {
+            let selected = o
                 .font_family
                 .as_deref()
                 .is_some_and(|f| f.eq_ignore_ascii_case(name));
             let value = name.clone();
-            choice(("font", i + 1), name.clone(), selected, move |cx| {
-                let value = value.clone();
-                Settings::update(cx, |s| s.font_family = Some(value))
-            })
+            choice(
+                ("font", i + 1),
+                name.clone(),
+                selected,
+                setter(target, move |o| o.font_family = Some(value.clone())),
+            )
             .font_family(SharedString::from(name.clone()))
         }));
         // Each font name is drawn in its own face as a preview.
@@ -814,61 +1375,124 @@ impl SettingsView {
             .justify_end()
             .children(fonts);
 
-        let size = s.font_size;
+        // Font size.
+        let size = look.font_size;
+        let inherited_size = is_profile && o.font_size.is_none();
         let font_size = div()
             .flex()
             .items_center()
             .gap_2()
-            .child(button("font-smaller", "−", move |cx| {
-                Settings::update(cx, |s| s.font_size = (size - 1.).max(MIN_FONT_SIZE))
-            }))
+            .when(is_profile, |d| {
+                d.child(choice(
+                    "font-size-default",
+                    "Default",
+                    inherited_size,
+                    set(|o| o.font_size = None),
+                ))
+            })
+            .child(button(
+                "font-smaller",
+                "−",
+                setter(target, move |o| {
+                    o.font_size = Some((size - 1.).max(MIN_FONT_SIZE))
+                }),
+            ))
             .child(
                 div()
                     .w(px(48.))
                     .flex()
                     .justify_center()
-                    .text_color(theme::text())
+                    .text_color(if inherited_size {
+                        theme::text_muted()
+                    } else {
+                        theme::text()
+                    })
                     .child(format!("{size} px")),
             )
-            .child(button("font-larger", "+", move |cx| {
-                Settings::update(cx, |s| s.font_size = (size + 1.).min(MAX_FONT_SIZE))
-            }))
-            .child(button("font-reset", "Reset", |cx| {
-                Settings::update(cx, |s| s.font_size = Settings::default().font_size)
-            }));
+            .child(button(
+                "font-larger",
+                "+",
+                setter(target, move |o| {
+                    o.font_size = Some((size + 1.).min(MAX_FONT_SIZE))
+                }),
+            ))
+            .when(!is_profile, |d| {
+                d.child(button(
+                    "font-reset",
+                    "Reset",
+                    set(|o| o.font_size = Some(DEFAULT_FONT_SIZE)),
+                ))
+            });
 
-        let tint = f32::from(s.background_tint) / 100.;
+        // Cursor.
+        let mut cursors: Vec<Stateful<Div>> = Vec::new();
+        if is_profile {
+            cursors.push(choice(
+                ("cursor-style", 9usize),
+                "Default",
+                o.cursor_style.is_none(),
+                set(|o| o.cursor_style = None),
+            ));
+        }
+        for (value, label) in [
+            (TextCursorStyle::Block, "Block"),
+            (TextCursorStyle::Bar, "Line"),
+        ] {
+            cursors.push(choice(
+                ("cursor-style", value as usize),
+                label,
+                o.cursor_style == Some(value),
+                setter(target, move |o| o.cursor_style = Some(value)),
+            ));
+        }
+        let cursor_help = match s.keybindings.label(Action::ToggleCursorStyle) {
+            Some(key) => format!("{key} switches it in the focused tab. "),
+            None => String::new(),
+        } + "Programs like editors can still choose their own.";
+
+        // Colors.
+        let tint = f32::from(look.background_tint) / 100.;
         let preview_font = SharedString::from(
-            s.font_family
+            look.font_family
                 .clone()
-                .unwrap_or_else(|| default_font.to_owned()),
+                .unwrap_or_else(|| automatic.to_owned()),
         );
+        let cards = ColorPalette::ALL.map(|p| {
+            palette_card(
+                p,
+                o.color_palette == Some(p),
+                setter(target, move |o| o.color_palette = Some(p)),
+            )
+        });
         let palettes = div()
             .flex()
             .flex_col()
             .gap_3()
             .child(palette_preview(
-                &s.color_palette.colors(),
+                &look.color_palette.colors(),
                 preview_font,
                 tint,
-                cx,
+                Wallpaper::image(cx, &slot),
             ))
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(5)
-                    .gap_2()
-                    .children(ColorPalette::ALL.map(|p| palette_card(p, p == s.color_palette))),
-            );
+            .when(is_profile, |d| {
+                d.child(div().flex().child(choice(
+                    "palette-default",
+                    format!("Default ({})", base.color_palette.name()),
+                    o.color_palette.is_none(),
+                    set(|o| o.color_palette = None),
+                )))
+            })
+            .child(div().grid().grid_cols(5).gap_2().children(cards));
 
-        let image_name = s.background_image.as_ref().map(|p| {
+        // Wallpaper.
+        let image_name = look.background_image.as_ref().map(|p| {
             p.file_name()
                 .unwrap_or(p.as_os_str())
                 .to_string_lossy()
                 .into_owned()
         });
-        let wallpaper_error = Wallpaper::error(cx);
-        let thumbnail = Wallpaper::image(cx).map(|image| {
+        let wallpaper_error = Wallpaper::error(cx, &slot);
+        let thumbnail = Wallpaper::image(cx, &slot).map(|image| {
             div()
                 .relative()
                 .flex_shrink_0()
@@ -878,24 +1502,66 @@ impl SettingsView {
                 .overflow_hidden()
                 .child(wallpaper::cover(image))
         });
+        let own_image = matches!(o.background_image, Some(BackgroundImage::Image(_)));
+        let pick = {
+            let target = target.clone();
+            move |cx: &mut App| choose_background_image(cx, target.clone())
+        };
+        let source = if is_profile {
+            let base_label = match base.background_image.as_ref().and_then(|p| p.file_name()) {
+                Some(name) => format!("Default ({})", name.to_string_lossy()),
+                None => "Default (none)".to_owned(),
+            };
+            segmented([
+                choice(
+                    ("background-source", 0usize),
+                    base_label,
+                    o.background_image.is_none(),
+                    set(|o| o.background_image = None),
+                ),
+                choice(
+                    ("background-source", 1usize),
+                    "None",
+                    o.background_image == Some(BackgroundImage::None),
+                    set(|o| o.background_image = Some(BackgroundImage::None)),
+                ),
+                choice(
+                    ("background-source", 2usize),
+                    if own_image {
+                        "Own picture"
+                    } else {
+                        "Own picture…"
+                    },
+                    own_image,
+                    pick.clone(),
+                ),
+            ])
+            .justify_start()
+        } else {
+            div()
+        };
         let image_controls = div()
             .flex()
             .items_center()
             .gap_2()
-            .child(button(
-                "choose-image",
-                if image_name.is_some() {
-                    "Change image…"
-                } else {
-                    "Choose image…"
-                },
-                choose_background_image,
-            ))
-            .when(image_name.is_some(), |d| {
+            .when(!is_profile || own_image, |d| {
+                d.child(button(
+                    "choose-image",
+                    if image_name.is_some() {
+                        "Change image…"
+                    } else {
+                        "Choose image…"
+                    },
+                    pick.clone(),
+                ))
+            })
+            .when(!is_profile && image_name.is_some(), |d| {
                 d.child(
-                    button("remove-image", "Remove", |cx| {
-                        Settings::update(cx, |s| s.background_image = None)
-                    })
+                    button(
+                        "remove-image",
+                        "Remove",
+                        set(|o| o.background_image = Some(BackgroundImage::None)),
+                    )
                     .text_color(gpui::rgb(0xff8a8a)),
                 )
             })
@@ -923,12 +1589,14 @@ impl SettingsView {
                         ),
                 )
             });
-        let blur = s.background_blur;
+        let blur = look.background_blur;
         let max_blur = f32::from(MAX_BACKGROUND_BLUR);
+        let own_tint_or_blur = o.background_tint.is_some() || o.background_blur.is_some();
         let background = div()
             .flex()
             .flex_col()
             .gap_4()
+            .child(source)
             .child(image_controls)
             .when_some(wallpaper_error, |d, e| {
                 d.child(
@@ -938,7 +1606,7 @@ impl SettingsView {
                         .child(format!("Cannot show this picture: {e}")),
                 )
             })
-            .when(s.background_image.is_some(), |d| {
+            .when(look.background_image.is_some(), |d| {
                 d.child(
                     div()
                         .flex()
@@ -947,11 +1615,15 @@ impl SettingsView {
                         .gap_y_4()
                         .child(labeled_slider(
                             "Tint opacity",
-                            format!("{}%", s.background_tint),
-                            slider("tint", tint, self.slider_drag.clone(), |v, cx| {
-                                let v = (v * 100.).round() as u8;
-                                Settings::update(cx, |s| s.background_tint = v)
-                            }),
+                            format!("{}%", look.background_tint),
+                            slider(
+                                "tint",
+                                tint,
+                                self.slider_drag.clone(),
+                                slider_setter(target, |o, v| {
+                                    o.background_tint = Some((v * 100.).round() as u8)
+                                }),
+                            ),
                         ))
                         .child(labeled_slider(
                             "Blur",
@@ -960,118 +1632,199 @@ impl SettingsView {
                                 "blur",
                                 f32::from(blur) / max_blur,
                                 self.slider_drag.clone(),
-                                move |v, cx| {
-                                    let v = (v * max_blur).round() as u8;
-                                    Settings::update(cx, |s| s.background_blur = v)
-                                },
+                                slider_setter(target, move |o, v| {
+                                    o.background_blur = Some((v * max_blur).round() as u8)
+                                }),
                             ),
                         )),
                 )
-                .child(div().flex().justify_end().child(button(
-                    "background-reset",
-                    "Reset tint and blur",
-                    |cx| {
-                        Settings::update(cx, |s| {
-                            s.background_tint = DEFAULT_BACKGROUND_TINT;
-                            s.background_blur = 0;
-                        })
-                    },
-                )))
+                .child(div().flex().justify_end().child(if is_profile {
+                    button(
+                        "background-reset",
+                        "Default tint and blur",
+                        set(|o| {
+                            o.background_tint = None;
+                            o.background_blur = None;
+                        }),
+                    )
+                    .when(!own_tint_or_blur, |d| d.opacity(0.4))
+                } else {
+                    button(
+                        "background-reset",
+                        "Reset tint and blur",
+                        set(|o| {
+                            o.background_tint = Some(DEFAULT_BACKGROUND_TINT);
+                            o.background_blur = Some(0);
+                        }),
+                    )
+                }))
             });
 
-        let editor = segmented([(true, "On"), (false, "Off")].map(|(value, label)| {
-            choice(
-                ("editor", value as usize),
-                label,
-                s.input_editor == value,
-                move |cx| Settings::update(cx, |s| s.input_editor = value),
-            )
-        }));
-
-        let scrollback = segmented(SCROLLBACK_CHOICES.iter().map(|&(value, label)| {
-            choice(
-                ("scrollback", value),
-                label,
-                s.scrollback_lines == value,
-                move |cx| Settings::update(cx, |s| s.scrollback_lines = value),
-            )
-        }));
-
-        let cursor = segmented(
-            [
-                (TextCursorStyle::Block, "Block"),
-                (TextCursorStyle::Bar, "Line"),
-            ]
-            .map(|(value, label)| {
-                choice(
-                    ("cursor-style", value as usize),
-                    label,
-                    s.cursor_style == value,
-                    move |cx| Settings::update(cx, |s| s.cursor_style = value),
-                )
-            }),
-        );
-        let cursor_help = match s.keybindings.label(Action::ToggleCursorStyle) {
-            Some(key) => format!("{key} switches it. "),
-            None => String::new(),
-        } + "Programs like editors can still choose their own.";
-
-        let sidebar_help = match s.keybindings.label(Action::ToggleSidebar) {
-            Some(key) => format!("{key} collapses it to a rail of numbered tabs or expands it. "),
-            None => String::new(),
-        } + "Drag its right edge to resize; double-click the edge to reset.";
-
+        let scope = if is_profile {
+            "This profile's tabs."
+        } else {
+            "Profiles set to Default."
+        };
         div()
             .flex()
             .flex_col()
-            .child(section("Tabs"))
-            .child(row(
-                "Tab layout",
-                "Tabs in a strip above the terminal, or in a sidebar on the left.",
-                layout,
-            ))
-            .when(s.tab_layout == TabLayout::Vertical, |d| {
-                d.child(row("Tab sidebar", sidebar_help, sidebar))
-            })
-            .child(row(
-                "New tabs open in",
-                "Where a new tab's shell starts.",
-                directory,
-            ))
             .child(section("Appearance"))
             .child(row("Font", "Monospace fonts installed on this PC.", fonts))
-            .child(row("Font size", "Applies to all tabs.", font_size))
-            .child(row("Cursor", cursor_help, cursor))
+            .child(row("Font size", scope, font_size))
+            .child(row("Cursor", cursor_help, segmented(cursors)))
             .child(block(
                 "Color palette",
                 "Foreground, background, cursor and the 16 ANSI colors. \
-                 Applies to all tabs; programs can still set their own.",
+                 Programs can still set their own.",
                 palettes,
             ))
-            .child(section("Background image"))
             .child(block(
                 "Wallpaper",
                 "A picture behind the terminal text, tinted with the palette's \
                  background so text stays readable.",
                 background,
             ))
-            .child(section("Shell"))
-            .child(row(
-                "Input editor",
-                "Edit PowerShell commands with the mouse and selection. New tabs.",
-                editor,
-            ))
-            .child(row(
-                "Scrollback",
-                "Lines of history kept per tab. New tabs.",
-                scrollback,
-            ))
     }
 }
 
+/// Which entry of the Profiles tab is being edited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Target {
+    Defaults,
+    Profile(String),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FieldKind {
+    Name,
+    Command,
+    Args,
+    Directory,
+}
+
+/// The text boxes of the profile being edited.
+struct ProfileFields {
+    id: String,
+    name: Entity<TextField>,
+    command: Entity<TextField>,
+    args: Entity<TextField>,
+    directory: Entity<TextField>,
+    _subscriptions: [Subscription; 4],
+}
+
+impl ProfileFields {
+    fn all(&self) -> [&Entity<TextField>; 4] {
+        [&self.name, &self.command, &self.args, &self.directory]
+    }
+}
+
+/// Save a text box of profile `id`.
+fn commit_field(cx: &mut App, id: &str, which: FieldKind, text: &str) {
+    let text = text.trim();
+    Settings::update(cx, |s| {
+        let others: Vec<Profile> = s
+            .all_profiles()
+            .iter()
+            .filter(|p| p.id != id)
+            .cloned()
+            .collect();
+        let Some(p) = s.profile_mut(id) else {
+            return;
+        };
+        match which {
+            // An empty name is not taken; the box shows the old one again.
+            FieldKind::Name if text.is_empty() => {}
+            FieldKind::Name => p.name = unique_name(text, &others),
+            FieldKind::Command if text.is_empty() => {}
+            FieldKind::Command => {
+                if let Shell::Custom { command, .. } = &mut p.shell {
+                    *command = text.trim_matches('"').to_owned();
+                }
+            }
+            FieldKind::Args => {
+                if let Shell::Custom { args, .. } = &mut p.shell {
+                    *args = split_args(text);
+                }
+            }
+            FieldKind::Directory => {
+                p.directory = (!text.is_empty()).then(|| text.to_owned());
+            }
+        }
+    });
+}
+
+/// Change the defaults' or a profile's appearance. The defaults are edited
+/// as a full set of overrides, so both share the controls.
+fn update_appearance(cx: &mut App, target: &Target, f: &dyn Fn(&mut AppearanceOverrides)) {
+    Settings::update(cx, |s| match target {
+        Target::Defaults => {
+            let mut o = s.appearance.as_overrides();
+            f(&mut o);
+            s.appearance = Appearance::from_overrides(&o);
+        }
+        Target::Profile(id) => {
+            if let Some(p) = s.profile_mut(id) {
+                f(&mut p.appearance);
+            }
+        }
+    })
+}
+
+fn setter(
+    target: &Target,
+    f: impl Fn(&mut AppearanceOverrides) + 'static,
+) -> impl Fn(&mut App) + 'static {
+    let target = target.clone();
+    move |cx| update_appearance(cx, &target, &f)
+}
+
+fn slider_setter(
+    target: &Target,
+    f: impl Fn(&mut AppearanceOverrides, f32) + 'static,
+) -> impl Fn(f32, &mut App) + 'static {
+    let target = target.clone();
+    move |v, cx| update_appearance(cx, &target, &|o| f(o, v))
+}
+
+/// Short description of a shell for the profile list.
+fn shell_label(shell: &Shell) -> String {
+    match shell {
+        Shell::Wsl {
+            distribution: Some(d),
+        } => format!("WSL \u{00B7} {d}"),
+        Shell::Custom { command, .. } => Path::new(command)
+            .file_name()
+            .map_or_else(|| command.clone(), |n| n.to_string_lossy().into_owned()),
+        other => other.kind().label().to_owned(),
+    }
+}
+
+/// Pick the program of custom profile `id`.
+fn choose_program(cx: &mut App, id: String) {
+    let picked = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("Use as shell".into()),
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(Some(paths))) = picked.await
+            && let Some(path) = paths.into_iter().next()
+        {
+            let _ = cx.update(|cx| {
+                commit_field(cx, &id, FieldKind::Command, &path.display().to_string())
+            });
+        }
+    })
+    .detach();
+}
+
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = Settings::get(cx).clone();
+        if self.page == Page::Profiles {
+            self.ensure_fields(&s, window, cx);
+        }
         let path = Settings::path();
         let file_row = div()
             .flex()
@@ -1106,7 +1859,12 @@ impl Render for SettingsView {
             None => "Esc to close".to_owned(),
         };
         let tabs = div().flex().gap_1().pt_2().children(
-            [(Page::General, "General"), (Page::Shortcuts, "Shortcuts")].map(|(page, label)| {
+            [
+                (Page::General, "General"),
+                (Page::Profiles, "Profiles"),
+                (Page::Shortcuts, "Shortcuts"),
+            ]
+            .map(|(page, label)| {
                 choice(
                     ("settings-tab", page as usize),
                     label,
@@ -1160,7 +1918,11 @@ impl Render for SettingsView {
             .child(
                 div()
                     .mx_auto()
-                    .max_w(px(760.))
+                    .max_w(px(if self.page == Page::Profiles {
+                        980.
+                    } else {
+                        760.
+                    }))
                     .px_8()
                     .py_6()
                     .flex()
@@ -1169,6 +1931,7 @@ impl Render for SettingsView {
                     .child(tabs)
                     .child(match self.page {
                         Page::General => self.general_page(&s, cx),
+                        Page::Profiles => self.profiles_page(&s, cx),
                         Page::Shortcuts => self.shortcuts_page(&s, cx),
                     })
                     .child(file_row),

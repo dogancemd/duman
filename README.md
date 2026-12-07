@@ -18,6 +18,10 @@ day. It is written in Rust and renders on the GPU.
   [`libghostty-vt`](https://github.com/ghostty-org/ghostty), over ConPTY.
 - **Tabs and split panes**: horizontal tab strip or a vertical sidebar that
   collapses to a numbered rail; new tabs and panes open in the current folder.
+- **Profiles**: PowerShell, Windows PowerShell, Command Prompt and every
+  WSL distribution are found automatically; each profile can have its own
+  font, colors and wallpaper. Pick one from the `▾` menu next to `+`, and
+  edit or add them under *Settings → Profiles*.
 - **Command line editor for PowerShell**: edit the prompt like a text box
   (click to place the caret, select, copy/paste, undo, multi-line), with
   PowerShell completion and history. Programs like `vim` or `ssh` still get

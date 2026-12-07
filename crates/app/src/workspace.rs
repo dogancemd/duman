@@ -9,13 +9,20 @@ use std::rc::Rc;
 use crate::element::rgb_to_hsla;
 use crate::keybindings::Action;
 use crate::panes::{Axis, Direction, Divider, Node, PaneId};
+use crate::profiles::Profile;
+#[cfg(test)]
+use crate::profiles::Shell;
 use crate::settings::{
-    DEFAULT_SIDEBAR_WIDTH, NewTabDirectory, Settings, TabLayout, clamp_sidebar_width,
+    DEFAULT_SIDEBAR_WIDTH, NewTabDirectory, Settings, TabLayout, TextCursorStyle,
+    clamp_sidebar_width,
 };
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::theme;
 use crate::view::{TerminalView, TerminalViewEvent};
-use crate::wallpaper::{self, Wallpaper};
+use crate::wallpaper::{self, Slot, Wallpaper, slot_for};
+
+/// Wallpapers drawn by single panes (when a tab's panes differ).
+type PaneWallpapers = std::collections::HashMap<PaneId, std::sync::Arc<gpui::RenderImage>>;
 use gpui::{
     AnyElement, AnyView, App, Bounds, ClickEvent, Context, CursorStyle, Div, ElementId, Entity,
     Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -47,6 +54,8 @@ const INACTIVE_PANE_DIM: f32 = 0.35;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     NewTab,
+    /// Pick the new tab's shell from a menu.
+    NewTabMenu,
     /// Close the focused pane (the tab with its last pane).
     ClosePane,
     Next,
@@ -73,13 +82,23 @@ struct SplitDrag {
     divider: Divider,
 }
 
-/// The right-click menu over a pane.
+/// What a popup menu is for.
+#[derive(Clone, Copy, Debug)]
+enum MenuTarget {
+    /// The right-click menu over a pane.
+    Pane { pane: PaneId, has_selection: bool },
+    /// The shells a new tab can run.
+    NewTab,
+}
+
+/// An open popup menu.
 #[derive(Clone, Copy, Debug)]
 struct ContextMenu {
-    pane: PaneId,
-    /// Window position of the click.
+    target: MenuTarget,
+    /// Window position of its top-left corner (the click).
     position: Point<Pixels>,
-    has_selection: bool,
+    /// Row picked with the arrow keys (new-tab menu).
+    highlighted: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,12 +109,14 @@ enum MenuAction {
     Split(Direction),
     ToggleZoom,
     ClosePane,
+    /// Open a tab running the n-th profile.
+    OpenProfile(usize),
 }
 
 impl MenuAction {
     /// The shortcut whose key the menu shows as a hint.
-    fn shortcut(self) -> Action {
-        match self {
+    fn shortcut(self) -> Option<Action> {
+        Some(match self {
             MenuAction::Copy => Action::Copy,
             MenuAction::Paste => Action::Paste,
             MenuAction::SelectAll => Action::SelectAll,
@@ -105,9 +126,13 @@ impl MenuAction {
             MenuAction::Split(Direction::Up) => Action::SplitUp,
             MenuAction::ToggleZoom => Action::ToggleZoom,
             MenuAction::ClosePane => Action::ClosePane,
-        }
+            MenuAction::OpenProfile(_) => return None,
+        })
     }
 }
+
+/// A row as drawn: label, action, enabled, key hint; `None` is a separator.
+type MenuRow = Option<(SharedString, MenuAction, bool, Option<SharedString>)>;
 
 /// A menu row; `None` is a separator.
 type MenuItem = Option<(&'static str, MenuAction, bool)>;
@@ -149,6 +174,24 @@ fn menu_items(has_selection: bool, split: bool, zoomed: bool) -> Vec<MenuItem> {
     items
 }
 
+/// The new-tab menu: one row per profile, the default one marked, with the
+/// digit that opens it while the menu is up.
+fn profile_rows(profiles: &[Profile], default_id: &str) -> Vec<MenuRow> {
+    profiles
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let label: SharedString = if p.id == default_id {
+                format!("{} (default)", p.name).into()
+            } else {
+                p.name.clone().into()
+            };
+            let hint = (i < 9).then(|| SharedString::from(format!("{}", i + 1)));
+            Some((label, MenuAction::OpenProfile(i), true, hint))
+        })
+        .collect()
+}
+
 /// The sidebar edge is being dragged.
 #[derive(Clone, Copy, Debug)]
 struct SidebarDrag {
@@ -166,6 +209,7 @@ fn command(action: Action) -> Option<Command> {
         Action::ToggleSettings => Command::ToggleSettings,
         Action::ToggleCursorStyle => Command::ToggleCursorStyle,
         Action::NewTab => Command::NewTab,
+        Action::NewTabMenu => Command::NewTabMenu,
         Action::ClosePane => Command::ClosePane,
         Action::NextTab => Command::Next,
         Action::PrevTab => Command::Prev,
@@ -279,11 +323,11 @@ impl Workspace {
         }
     }
 
-    fn new_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Pane {
+    fn new_pane(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) -> Pane {
         let cwd = self.new_terminal_cwd(cx);
         let id = self.next_pane;
         self.next_pane += 1;
-        let view = cx.new(|cx| TerminalView::new(cwd, window, cx));
+        let view = cx.new(|cx| TerminalView::new(profile, cwd, window, cx));
         let events = cx.subscribe_in(&view, window, Self::on_terminal_event);
         // Clicking a pane focuses its terminal; follow it.
         let handle = view.read(cx).focus_handle_ref().clone();
@@ -297,9 +341,15 @@ impl Workspace {
         }
     }
 
-    /// Open a tab after the active one.
+    /// Open a tab running the default profile after the active one.
     fn open_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.new_pane(window, cx);
+        let profile = Settings::get(cx).default_profile();
+        self.open_tab_with(profile, window, cx);
+    }
+
+    /// Open a tab running `profile` after the active one.
+    fn open_tab_with(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.new_pane(profile, window, cx);
         let index = if self.tabs.is_empty() {
             0
         } else {
@@ -363,7 +413,19 @@ impl Workspace {
         if self.settings.is_some() || self.active >= self.tabs.len() {
             return;
         }
-        let pane = self.new_pane(window, cx);
+        // A split runs the same shell as the pane it splits.
+        let profile = match self.active_view() {
+            // As the profile is now (it may have been edited since).
+            Some(view) => {
+                let started = view.read(cx).profile();
+                Settings::get(cx)
+                    .profile(&started.id)
+                    .unwrap_or(started)
+                    .clone()
+            }
+            None => Settings::get(cx).default_profile(),
+        };
+        let pane = self.new_pane(profile, window, cx);
         let tab = &mut self.tabs[self.active];
         if !tab.layout.split(tab.focused, pane.id, side) {
             return;
@@ -492,9 +554,12 @@ impl Workspace {
             TerminalViewEvent::ContextMenu(position) => {
                 self.split_drag = None;
                 self.context_menu = Some(ContextMenu {
-                    pane: id,
+                    target: MenuTarget::Pane {
+                        pane: id,
+                        has_selection: view.read(cx).has_selection(),
+                    },
                     position: *position,
-                    has_selection: view.read(cx).has_selection(),
+                    highlighted: None,
                 });
                 cx.notify();
             }
@@ -506,21 +571,31 @@ impl Workspace {
             return;
         };
         cx.notify();
+        if let MenuAction::OpenProfile(i) = action {
+            if let Some(profile) = Settings::get(cx).all_profiles().get(i).cloned() {
+                self.open_tab_with(profile, window, cx);
+            }
+            return;
+        }
+        let MenuTarget::Pane { pane, .. } = menu.target else {
+            return;
+        };
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
-        let Some(view) = tab.pane(menu.pane).map(|p| p.view.clone()) else {
+        let Some(view) = tab.pane(pane).map(|p| p.view.clone()) else {
             return;
         };
         // The right-click focused this pane; act on it even if focus moved.
-        tab.focused = menu.pane;
+        tab.focused = pane;
         match action {
             MenuAction::Copy => view.update(cx, |v, cx| v.copy(cx)),
             MenuAction::Paste => view.update(cx, |v, cx| v.paste_clipboard(window, cx)),
             MenuAction::SelectAll => view.update(cx, |v, _| v.select_all()),
             MenuAction::Split(side) => return self.split(side, window, cx),
             MenuAction::ToggleZoom => return self.run(Command::ToggleZoom, window, cx),
-            MenuAction::ClosePane => return self.close_pane(self.active, menu.pane, window, cx),
+            MenuAction::ClosePane => return self.close_pane(self.active, pane, window, cx),
+            MenuAction::OpenProfile(_) => unreachable!("handled above"),
         }
         self.activate(self.active, window, cx);
     }
@@ -529,6 +604,17 @@ impl Workspace {
         let n = self.tabs.len();
         match cmd {
             Command::NewTab => self.open_tab(window, cx),
+            Command::NewTabMenu => {
+                // From the keyboard: at the top-left of the terminal area,
+                // first row highlighted.
+                let at = self
+                    .pane_area
+                    .get()
+                    .map_or(Point::new(px(8.), px(8.)), |b| {
+                        b.origin + Point::new(px(8.), px(8.))
+                    });
+                self.open_profile_menu(at, Some(0), cx)
+            }
             Command::ClosePane if self.settings.is_some() => self.close_settings(window, cx),
             Command::ClosePane => {
                 if let Some(tab) = self.tabs.get(self.active) {
@@ -544,7 +630,22 @@ impl Workspace {
             Command::ToggleSettings if self.settings.is_some() => self.close_settings(window, cx),
             Command::ToggleSettings => self.open_settings(window, cx),
             Command::ToggleCursorStyle => {
-                Settings::update(cx, |s| s.cursor_style = s.cursor_style.toggled())
+                // The focused terminal's profile if it has its own cursor,
+                // else the default for all.
+                let id = self.active_view().map(|v| v.read(cx).profile().id.clone());
+                Settings::update(cx, |s| {
+                    let own = id.as_deref().and_then(|id| {
+                        s.profile(id)?.appearance.cursor_style?;
+                        s.profile_mut(id)
+                    });
+                    match own {
+                        Some(p) => {
+                            p.appearance.cursor_style =
+                                p.appearance.cursor_style.map(TextCursorStyle::toggled)
+                        }
+                        None => s.appearance.cursor_style = s.appearance.cursor_style.toggled(),
+                    }
+                })
             }
             Command::Split(side) => self.split(side, window, cx),
             Command::FocusPane(dir) => self.focus_pane(dir, window, cx),
@@ -569,7 +670,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let k = &event.keystroke;
-        // Any key closes the menu; Escape does nothing else.
+        if self.profile_menu_key(event, window, cx) {
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        // Any other key closes the menu; Escape does nothing else.
         if self.context_menu.take().is_some() {
             cx.notify();
             if k.key == "escape" {
@@ -698,6 +804,42 @@ impl Workspace {
             .child(icon)
     }
 
+    /// The `▾` beside a new-tab button: opens the menu of shells.
+    fn profile_menu_button(&self, id: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let open = matches!(
+            self.context_menu,
+            Some(ContextMenu {
+                target: MenuTarget::NewTab,
+                ..
+            })
+        );
+        let tip: SharedString = match Settings::get(cx).keybindings.label(Action::NewTabMenu) {
+            Some(key) => format!("New tab with another shell ({key})").into(),
+            None => "New tab with another shell".into(),
+        };
+        div()
+            .id(id)
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .font_family(theme::SYMBOL_FONT)
+            .text_size(px(10.))
+            .text_color(if open {
+                theme::text()
+            } else {
+                theme::text_muted()
+            })
+            .when(open, |d| d.bg(theme::pressed()))
+            .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+            .tooltip(move |_, cx| Tooltip::view(tip.clone(), cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| this.profile_menu_from_click(e, cx)),
+            )
+            .child("\u{25BE}")
+    }
+
     fn settings_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         self.icon_button(
             "settings",
@@ -743,7 +885,15 @@ impl Workspace {
             )
             .w(px(TAB_BAR_HEIGHT))
             .h_full()
-            .text_size(px(16.));
+            .text_size(px(16.))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| this.profile_menu_from_click(e, cx)),
+            );
+        let new_tab_menu = self
+            .profile_menu_button("new-tab-menu", cx)
+            .w(px(20.))
+            .h_full();
         div()
             .flex()
             .flex_shrink_0()
@@ -761,6 +911,7 @@ impl Workspace {
                     .children(tabs),
             )
             .child(new_tab)
+            .child(new_tab_menu)
             .child(div().flex_1())
             .child(self.settings_button(cx).w(px(TAB_BAR_HEIGHT)).h_full())
     }
@@ -819,6 +970,18 @@ impl Workspace {
             Box::new(|this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.open_tab(w, cx))
                 as Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>,
             cx,
+        )
+        .pr_1()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, e: &MouseDownEvent, _, cx| this.profile_menu_from_click(e, cx)),
+        )
+        .child(div().flex_1())
+        .child(
+            self.profile_menu_button("sidebar-new-tab-menu", cx)
+                .w(px(22.))
+                .h(px(22.))
+                .rounded_sm(),
         );
         let settings = footer_row(
             "settings",
@@ -986,7 +1149,7 @@ impl Workspace {
             None => text.to_owned(),
         };
         let expand_tip = tip("Show tabs", Action::ToggleSidebar);
-        let new_tab_tip = tip("New tab", Action::NewTab);
+        let new_tab_tip = tip("New tab", Action::NewTab) + ", right-click for another shell";
         let settings_tip = tip("Settings", Action::ToggleSettings);
         let tool = |id: &'static str, icon: &'static str, tip: String, selected: bool| {
             rail_button(id.into(), icon.into(), tip.into())
@@ -1010,6 +1173,10 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| this.open_tab(window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| this.profile_menu_from_click(e, cx)),
             );
         let settings = tool("rail-settings", GEAR, settings_tip, self.settings.is_some())
             .on_mouse_down(
@@ -1116,26 +1283,54 @@ impl Workspace {
 
 /// Split panes.
 impl Workspace {
-    /// The active tab's panes, with the wallpaper drawn once behind them.
+    /// The active tab's panes. Panes that show the same wallpaper share
+    /// one drawn behind all of them, so it spans the split; otherwise each
+    /// pane draws its own.
     fn render_panes(&self, bg: Hsla, cx: &mut Context<Self>) -> Div {
         let area = self.pane_area.clone();
         let recorder = canvas(move |bounds, _, _| area.set(Some(bounds)), |_, _, _, _| {})
             .absolute()
             .size_full();
-        let root = div()
-            .relative()
-            .flex()
-            .size_full()
-            .overflow_hidden()
-            .when_some(Wallpaper::image(cx), |d, image| {
+        let root = div().relative().flex().size_full().overflow_hidden();
+        let Some(tab) = self.tabs.get(self.active) else {
+            return root.child(recorder);
+        };
+        let zoomed = tab.zoomed.and_then(|id| tab.pane(id));
+        let shown: Vec<&Pane> = match zoomed {
+            Some(pane) => vec![pane],
+            None => tab.panes.iter().collect(),
+        };
+        let settings = Settings::get(cx);
+        let slots: Vec<(PaneId, Slot)> = shown
+            .iter()
+            .map(|p| (p.id, slot_for(settings, &p.view.read(cx).profile().id)))
+            .collect();
+        let shared = slots
+            .first()
+            .filter(|(_, first)| slots.iter().all(|(_, s)| s == first))
+            .map(|(_, s)| s.clone());
+        let own: PaneWallpapers = match &shared {
+            Some(_) => PaneWallpapers::default(),
+            None => slots
+                .iter()
+                .filter_map(|(id, slot)| Some((*id, Wallpaper::image(cx, slot)?)))
+                .collect(),
+        };
+        let root = root
+            .when_some(shared.and_then(|s| Wallpaper::image(cx, &s)), |d, image| {
                 d.child(wallpaper::cover(image))
             })
             .child(recorder);
-        let Some(tab) = self.tabs.get(self.active) else {
-            return root;
-        };
-        if let Some(pane) = tab.zoomed.and_then(|id| tab.pane(id)) {
-            return root.child(div().size_full().child(pane.view.clone()));
+        if let Some(pane) = zoomed {
+            return root.child(
+                div()
+                    .relative()
+                    .size_full()
+                    .when_some(own.get(&pane.id).cloned(), |d, image| {
+                        d.child(wallpaper::cover(image))
+                    })
+                    .child(pane.view.clone()),
+            );
         }
         let handles: Vec<_> = tab
             .layout
@@ -1144,11 +1339,11 @@ impl Workspace {
             .enumerate()
             .map(|(i, d)| self.divider_handle(i, d, cx))
             .collect();
-        root.child(self.render_node(tab, &tab.layout, bg))
+        root.child(self.render_node(tab, &tab.layout, bg, &own))
             .children(handles)
     }
 
-    fn render_node(&self, tab: &Tab, node: &Node, bg: Hsla) -> AnyElement {
+    fn render_node(&self, tab: &Tab, node: &Node, bg: Hsla, own: &PaneWallpapers) -> AnyElement {
         match node {
             Node::Leaf(id) => {
                 let Some(pane) = tab.pane(*id) else {
@@ -1160,6 +1355,9 @@ impl Workspace {
                 div()
                     .relative()
                     .size_full()
+                    .when_some(own.get(id).cloned(), |d, image| {
+                        d.child(wallpaper::cover(image))
+                    })
                     .child(pane.view.clone())
                     .when(*id != tab.focused, |d| {
                         d.child(div().absolute().inset_0().bg(bg.opacity(INACTIVE_PANE_DIM)))
@@ -1182,7 +1380,7 @@ impl Workspace {
                         .overflow_hidden()
                         .when(row, |d| d.h_full())
                         .when(!row, |d| d.w_full())
-                        .child(self.render_node(tab, node, bg));
+                        .child(self.render_node(tab, node, bg, own));
                     d.style().flex_grow = Some(share);
                     d
                 };
@@ -1319,7 +1517,7 @@ impl Workspace {
     }
 }
 
-/// The right-click menu.
+/// Popup menus: the right-click menu over a pane and the new-tab menu.
 impl Workspace {
     fn close_context_menu(&mut self, cx: &mut Context<Self>) {
         if self.context_menu.take().is_some() {
@@ -1327,29 +1525,142 @@ impl Workspace {
         }
     }
 
+    /// The shells a new tab can run, with its top-left corner at `position`.
+    fn open_profile_menu(
+        &mut self,
+        position: Point<Pixels>,
+        highlighted: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.split_drag = None;
+        self.context_menu = Some(ContextMenu {
+            target: MenuTarget::NewTab,
+            position,
+            highlighted,
+        });
+        cx.notify();
+    }
+
+    /// A press on a new-tab button's menu part (or a right-click on it).
+    fn profile_menu_from_click(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if matches!(
+            self.context_menu,
+            Some(ContextMenu {
+                target: MenuTarget::NewTab,
+                ..
+            })
+        ) {
+            // A second press on the button closes the menu.
+            self.close_context_menu(cx);
+        } else {
+            self.open_profile_menu(e.position, None, cx);
+        }
+    }
+
+    /// Keys while the new-tab menu is open: arrows move, Enter opens the
+    /// highlighted shell, 1-9 open one directly, and the menu's own
+    /// shortcut closes it (its key repeats do nothing). Returns whether
+    /// the key was used.
+    fn profile_menu_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let k = &event.keystroke;
+        let Some(menu) = &mut self.context_menu else {
+            return false;
+        };
+        if !matches!(menu.target, MenuTarget::NewTab) {
+            return false;
+        }
+        if Settings::get(cx).keybindings.lookup_keystroke(k) == Some(Action::NewTabMenu) {
+            if !event.is_held {
+                self.close_context_menu(cx);
+            }
+            return true;
+        }
+        if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
+            return false;
+        }
+        let count = Settings::get(cx).all_profiles().len();
+        if count == 0 {
+            return false;
+        }
+        let pick = match k.key.as_str() {
+            "down" => {
+                menu.highlighted = Some(menu.highlighted.map_or(0, |i| (i + 1) % count));
+                None
+            }
+            "up" => {
+                menu.highlighted = Some(
+                    menu.highlighted
+                        .map_or(count - 1, |i| (i + count - 1) % count),
+                );
+                None
+            }
+            "home" => {
+                menu.highlighted = Some(0);
+                None
+            }
+            "end" => {
+                menu.highlighted = Some(count - 1);
+                None
+            }
+            "enter" | "space" => Some(menu.highlighted.unwrap_or(0)),
+            key => match key.parse::<usize>() {
+                Ok(n @ 1..=9) if n <= count => Some(n - 1),
+                _ => return false,
+            },
+        };
+        match pick {
+            Some(i) => self.run_menu_action(MenuAction::OpenProfile(i), window, cx),
+            None => cx.notify(),
+        }
+        true
+    }
+
+    /// The menu's rows as drawn.
+    fn menu_rows(&self, menu: &ContextMenu, cx: &App) -> Vec<MenuRow> {
+        let settings = Settings::get(cx);
+        let bindings = &settings.keybindings;
+        match menu.target {
+            MenuTarget::Pane { has_selection, .. } => {
+                let (split, zoomed) = self.tabs.get(self.active).map_or((false, false), |t| {
+                    (!t.layout.is_leaf(), t.zoomed.is_some())
+                });
+                menu_items(has_selection, split, zoomed)
+                    .into_iter()
+                    .map(|item| {
+                        item.map(|(label, action, enabled)| {
+                            let hint = action.shortcut().and_then(|a| bindings.label(a));
+                            (label.into(), action, enabled, hint.map(Into::into))
+                        })
+                    })
+                    .collect()
+            }
+            MenuTarget::NewTab => {
+                profile_rows(settings.all_profiles(), &settings.default_profile().id)
+            }
+        }
+    }
+
     /// The menu at the click, kept inside the window, over a layer that
     /// closes it on a press anywhere else.
     fn render_context_menu(&self, menu: ContextMenu, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (split, zoomed) = self.tabs.get(self.active).map_or((false, false), |t| {
-            (!t.layout.is_leaf(), t.zoomed.is_some())
-        });
-        let bindings = &Settings::get(cx).keybindings;
-        let hints: Vec<Option<String>> = menu_items(menu.has_selection, split, zoomed)
-            .iter()
-            .map(|item| item.and_then(|(_, action, _)| bindings.label(action.shortcut())))
-            .collect();
-        let rows: Vec<AnyElement> = menu_items(menu.has_selection, split, zoomed)
+        let rows: Vec<AnyElement> = self
+            .menu_rows(&menu, cx)
             .into_iter()
-            .zip(hints)
             .enumerate()
-            .map(|(i, (item, hint))| match item {
+            .map(|(i, item)| match item {
                 None => div()
                     .mx_1()
                     .my_1()
                     .h(px(1.))
                     .bg(theme::border())
                     .into_any_element(),
-                Some((label, action, enabled)) => div()
+                Some((label, action, enabled, hint)) => div()
                     .id(("menu-item", i))
                     .flex()
                     .items_center()
@@ -1358,6 +1669,7 @@ impl Workspace {
                     .h(px(26.))
                     .px_3()
                     .rounded_sm()
+                    .when(menu.highlighted == Some(i), |d| d.bg(theme::hover()))
                     .when(enabled, |d| {
                         d.text_color(theme::text())
                             .hover(|s| s.bg(theme::hover()))
@@ -1525,10 +1837,30 @@ mod tests {
     #[test]
     fn every_menu_action_has_a_shortcut_action() {
         for item in menu_items(true, true, false).into_iter().flatten() {
-            let action = item.1.shortcut();
+            let action = item.1.shortcut().expect("pane menu actions have shortcuts");
             assert!(!action.label().is_empty());
         }
-        assert_eq!(MenuAction::Split(Direction::Up).shortcut(), Action::SplitUp);
+        assert_eq!(
+            MenuAction::Split(Direction::Up).shortcut(),
+            Some(Action::SplitUp)
+        );
+        assert_eq!(MenuAction::OpenProfile(0).shortcut(), None);
+    }
+
+    #[test]
+    fn new_tab_menu() {
+        assert_eq!(cmd("ctrl+shift+space"), Some(Command::NewTabMenu));
+        let profiles: Vec<Profile> = (0..11)
+            .map(|i| Profile::new(&format!("s{i}"), &format!("Shell {i}"), Shell::Cmd))
+            .collect();
+        let rows = profile_rows(&profiles, "s2");
+        let row = |i: usize| rows[i].clone().unwrap();
+        assert_eq!(row(0).0, "Shell 0");
+        assert_eq!(row(2).0, "Shell 2 (default)");
+        assert_eq!(row(2).1, MenuAction::OpenProfile(2));
+        assert_eq!(row(0).3, Some("1".into()));
+        assert_eq!(row(8).3, Some("9".into()));
+        assert_eq!(row(9).3, None);
     }
 
     #[test]

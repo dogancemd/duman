@@ -15,7 +15,6 @@ use gpui::{
 use terminal_core::{
     EngineOptions, GridSize, InputModes, KeyCode, Modifiers, MouseButton, MouseInput, MouseKind,
     RenderSnapshot, SessionCommand, SessionEvent, SessionHandle, SessionOptions, SurfaceGeometry,
-    resolve_default_shell,
 };
 
 use crate::editor::compose::{Composed, EditorFrame, compose};
@@ -25,6 +24,7 @@ use crate::element::{TerminalElement, rgb_to_hsla};
 use crate::keybindings::Action;
 use crate::keys;
 use crate::palette::ColorPalette;
+use crate::profiles::Profile;
 use crate::scrollbar::{self, BarGeometry};
 use crate::settings::{Settings, TextCursorStyle};
 use crate::wallpaper::Wallpaper;
@@ -103,6 +103,8 @@ pub struct TerminalView {
     title: Option<String>,
     /// Working directory the shell last reported (OSC 7).
     cwd: Option<PathBuf>,
+    /// The shell this terminal runs (splits of it run the same).
+    profile: Profile,
     /// Directory to start the shell in.
     start_cwd: Option<PathBuf>,
     pub(crate) snapshot: Option<Arc<RenderSnapshot>>,
@@ -160,13 +162,18 @@ pub struct TerminalView {
 }
 
 impl TerminalView {
-    pub fn new(start_cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        profile: Profile,
+        start_cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
-        let settings = Settings::get(cx);
-        let font_choice = settings.font_family.clone();
-        let font_size = px(settings.font_size);
-        let palette = settings.color_palette;
-        let cursor_style = settings.cursor_style;
+        let look = Settings::get(cx).appearance_for(&profile.id);
+        let font_choice = look.font_family.clone();
+        let font_size = px(look.font_size);
+        let palette = look.color_palette;
+        let cursor_style = look.cursor_style;
         let font = pick_font(window, font_choice.as_deref());
 
         // Start the shell only after the window exists. Creating the
@@ -199,6 +206,7 @@ impl TerminalView {
             session: None,
             title: None,
             cwd: None,
+            profile,
             start_cwd,
             snapshot: None,
             font,
@@ -238,20 +246,20 @@ impl TerminalView {
     /// Font settings apply live (the element re-measures cells and the
     /// grid resizes); shell options apply to the next session.
     fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = Settings::get(cx);
-        if settings.font_family != self.font_choice {
-            self.font_choice = settings.font_family.clone();
+        let look = Settings::get(cx).appearance_for(&self.profile.id);
+        if look.font_family != self.font_choice {
+            self.font_choice = look.font_family.clone();
             self.font = pick_font(window, self.font_choice.as_deref());
         }
-        self.font_size = px(settings.font_size);
-        if settings.color_palette != self.palette {
-            self.palette = settings.color_palette;
+        self.font_size = px(look.font_size);
+        if look.color_palette != self.palette {
+            self.palette = look.color_palette;
             if let Some(session) = &self.session {
                 session.send(SessionCommand::SetColors(self.palette.scheme()));
             }
         }
-        if settings.cursor_style != self.cursor_style {
-            self.cursor_style = settings.cursor_style;
+        if look.cursor_style != self.cursor_style {
+            self.cursor_style = look.cursor_style;
             if let Some(session) = &self.session {
                 session.send(SessionCommand::SetCursorShape(self.cursor_style.shape()));
             }
@@ -269,14 +277,18 @@ impl TerminalView {
         });
 
         crate::startup::mark(crate::startup::Mark::ShellSpawn);
-        let mut spawn = resolve_default_shell();
-        spawn.cwd = self.start_cwd.clone().filter(|d| d.is_dir());
-        tracing::info!(program = %spawn.program.display(), "starting default shell");
+        let spawn = self.profile.spawn_spec(self.start_cwd.as_deref());
+        tracing::info!(
+            profile = %self.profile.name,
+            program = %spawn.program.display(),
+            args = ?spawn.args,
+            "starting shell"
+        );
         let settings = Settings::get(cx);
         let mut engine = EngineOptions {
             scrollback_lines: settings.scrollback_lines,
-            colors: settings.color_palette.scheme(),
-            cursor_shape: settings.cursor_style.shape(),
+            colors: self.palette.scheme(),
+            cursor_shape: self.cursor_style.shape(),
             ..EngineOptions::default()
         };
         if let Some(grid) = self.grid {
@@ -334,9 +346,18 @@ impl TerminalView {
         self.cwd.as_deref()
     }
 
-    /// Label for the tab: the program's own title, else the directory.
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    /// Label for the tab: the program's own title, else the directory,
+    /// else the profile's name.
     pub fn label(&self) -> String {
-        tab_label(self.title.as_deref(), self.cwd.as_deref())
+        tab_label(
+            self.title.as_deref(),
+            self.cwd.as_deref(),
+            &self.profile.name,
+        )
     }
 
     /// Stop the shell without blocking the UI (the tab is being closed).
@@ -1044,8 +1065,8 @@ fn percent_decode(s: &str) -> Option<String> {
 
 /// Tab label. A title that is only the shell's executable path (what
 /// PowerShell sets by default) says less than the directory, so the
-/// directory wins over it.
-fn tab_label(title: Option<&str>, cwd: Option<&Path>) -> String {
+/// directory wins over it, and the profile's name over both.
+fn tab_label(title: Option<&str>, cwd: Option<&Path>, profile: &str) -> String {
     let is_exe_path = |t: &str| {
         let t = t.trim();
         t.to_ascii_lowercase().ends_with(".exe") && (t.contains('\\') || t.contains('/'))
@@ -1059,10 +1080,7 @@ fn tab_label(title: Option<&str>, cwd: Option<&Path>) -> String {
             None => dir.display().to_string(),
         };
     }
-    if let Some(stem) = title.and_then(|t| Path::new(t.trim()).file_stem()) {
-        return stem.to_string_lossy().into_owned();
-    }
-    "Terminal".to_owned()
+    profile.to_owned()
 }
 
 fn map_button(b: gpui::MouseButton) -> Option<MouseButton> {
@@ -1126,8 +1144,12 @@ impl Render for TerminalView {
         // wallpaper shows through them under a tint of that background.
         // The workspace draws the wallpaper once behind all split panes,
         // so it spans them instead of repeating in each.
-        let tint = f32::from(Settings::get(cx).background_tint) / 100.;
-        let has_wallpaper = Wallpaper::image(cx).is_some();
+        let tint = f32::from(
+            Settings::get(cx)
+                .appearance_for(&self.profile.id)
+                .background_tint,
+        ) / 100.;
+        let has_wallpaper = Wallpaper::for_profile(cx, &self.profile.id).is_some();
         self.update_command_marks(cx);
         div()
             .relative()
@@ -1292,14 +1314,17 @@ mod tests {
     #[test]
     fn tab_labels() {
         let exe = Some(r"C:\Program Files\PowerShell\7\pwsh.exe");
-        assert_eq!(tab_label(exe, None), "pwsh");
-        assert_eq!(tab_label(exe, Some(Path::new(r"C:\Users\me"))), "me");
+        let label = |title, cwd| tab_label(title, cwd, "PowerShell");
+        assert_eq!(label(exe, None), "PowerShell");
+        assert_eq!(label(exe, Some(Path::new(r"C:\Users\me"))), "me");
         assert_eq!(
-            tab_label(Some("vim notes.txt"), Some(Path::new(r"C:\x"))),
+            label(Some("vim notes.txt"), Some(Path::new(r"C:\x"))),
             "vim notes.txt"
         );
-        assert_eq!(tab_label(None, Some(Path::new(r"C:\"))), r"C:\");
-        assert_eq!(tab_label(None, None), "Terminal");
+        assert_eq!(label(None, Some(Path::new(r"C:\"))), r"C:\");
+        assert_eq!(label(None, None), "PowerShell");
+        let cmd = Some(r"C:\WINDOWS\system32\cmd.exe");
+        assert_eq!(tab_label(cmd, None, "Command Prompt"), "Command Prompt");
     }
 
     #[test]

@@ -1,7 +1,10 @@
-//! The terminal wallpaper: an app-wide global holding the picture from the
-//! settings, decoded, downscaled and blurred on a background thread and
-//! shared by every tab. The tint over it is drawn by the views.
+//! Terminal wallpapers: an app-wide global holding the pictures from the
+//! settings, decoded, downscaled and blurred on a background thread. The
+//! defaults' picture is one slot shared by every profile that shows it; a
+//! profile with a picture (or blur) of its own gets its own slot. The tint
+//! over the picture is drawn by the views.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +20,18 @@ const MAX_EDGE: u32 = 2560;
 /// the picture is reprocessed.
 const DEBOUNCE: Duration = Duration::from_millis(60);
 
+/// Which picture a terminal shows: `None` is the defaults' one, `Some(id)`
+/// that of profile `id`.
+pub type Slot = Option<String>;
+
+/// The slot for terminals of profile `id`.
+pub fn slot_for(settings: &Settings, id: &str) -> Slot {
+    let own = settings.appearance_for(id).wallpaper();
+    (own != settings.appearance.wallpaper()).then(|| id.to_owned())
+}
+
 #[derive(Default)]
-pub struct Wallpaper {
+struct Picture {
     /// Picture and blur the current (or pending) image is for.
     wanted: Option<(PathBuf, u8)>,
     image: Option<Arc<RenderImage>>,
@@ -26,6 +39,11 @@ pub struct Wallpaper {
     source: Option<(PathBuf, Arc<RgbaImage>)>,
     error: Option<String>,
     _task: Option<Task<()>>,
+}
+
+#[derive(Default)]
+pub struct Wallpaper {
+    slots: HashMap<Slot, Picture>,
 }
 
 impl Global for Wallpaper {}
@@ -37,14 +55,19 @@ impl Wallpaper {
         cx.observe_global::<Settings>(sync).detach();
     }
 
-    /// The picture to draw, once loaded.
-    pub fn image(cx: &App) -> Option<Arc<RenderImage>> {
-        cx.global::<Self>().image.clone()
+    /// The picture to draw in `slot`, once loaded.
+    pub fn image(cx: &App, slot: &Slot) -> Option<Arc<RenderImage>> {
+        cx.global::<Self>().slots.get(slot)?.image.clone()
     }
 
-    /// Why the picture from the settings could not be shown.
-    pub fn error(cx: &App) -> Option<String> {
-        cx.global::<Self>().error.clone()
+    /// Why the picture of `slot` could not be shown.
+    pub fn error(cx: &App, slot: &Slot) -> Option<String> {
+        cx.global::<Self>().slots.get(slot)?.error.clone()
+    }
+
+    /// The picture for terminals of profile `id`.
+    pub fn for_profile(cx: &App, id: &str) -> Option<Arc<RenderImage>> {
+        Self::image(cx, &slot_for(Settings::get(cx), id))
     }
 }
 
@@ -60,33 +83,52 @@ pub fn cover(image: Arc<RenderImage>) -> impl IntoElement {
     )
 }
 
-/// Start loading when the picture or its blur changed in the settings.
+/// Start loading the pictures that changed in the settings; drop slots no
+/// longer used.
 fn sync(cx: &mut App) {
     let s = Settings::get(cx);
-    let wanted = s.background_image.clone().map(|p| (p, s.background_blur));
-    if cx.global::<Wallpaper>().wanted == wanted {
+    let mut wanted: HashMap<Slot, (PathBuf, u8)> = HashMap::new();
+    if let Some(w) = s.appearance.wallpaper() {
+        wanted.insert(None, w);
+    }
+    for p in s.all_profiles() {
+        let slot = slot_for(s, &p.id);
+        if slot.is_some()
+            && let Some(w) = s.appearance_for(&p.id).wallpaper()
+        {
+            wanted.insert(slot, w);
+        }
+    }
+    let unused: Vec<Arc<RenderImage>> = cx.update_global(|w: &mut Wallpaper, _| {
+        let gone: Vec<Slot> = w
+            .slots
+            .keys()
+            .filter(|k| !wanted.contains_key(*k))
+            .cloned()
+            .collect();
+        gone.into_iter()
+            .filter_map(|k| w.slots.remove(&k)?.image)
+            .collect()
+    });
+    for image in unused {
+        cx.drop_image(image, None);
+    }
+    for (slot, picture) in wanted {
+        sync_slot(cx, slot, picture);
+    }
+}
+
+fn sync_slot(cx: &mut App, slot: Slot, (path, blur): (PathBuf, u8)) {
+    let wanted = Some((path.clone(), blur));
+    let current = cx.global::<Wallpaper>().slots.get(&slot);
+    if current.is_some_and(|p| p.wanted == wanted) {
         return;
     }
-    let Some((path, blur)) = wanted.clone() else {
-        let old = cx.update_global(|w: &mut Wallpaper, _| {
-            w.wanted = None;
-            w.source = None;
-            w.error = None;
-            w._task = None;
-            w.image.take()
-        });
-        if let Some(old) = old {
-            cx.drop_image(old, None);
-        }
-        return;
-    };
-
-    let source = cx
-        .global::<Wallpaper>()
-        .source
-        .as_ref()
+    let source = current
+        .and_then(|p| p.source.as_ref())
         .filter(|(p, _)| *p == path)
         .map(|(_, img)| img.clone());
+    let task_slot = slot.clone();
     let task = cx.spawn(async move |cx| {
         cx.background_executor().timer(DEBOUNCE).await;
         let job_path = path.clone();
@@ -103,20 +145,21 @@ fn sync(cx: &mut App) {
             .await;
         let _ = cx.update(|cx| {
             let old = cx.update_global(|w: &mut Wallpaper, _| {
-                if w.wanted.as_ref() != Some(&(path.clone(), blur)) {
+                let p = w.slots.get_mut(&task_slot)?;
+                if p.wanted.as_ref() != Some(&(path.clone(), blur)) {
                     return None; // superseded
                 }
                 match result {
                     Ok((source, image)) => {
-                        w.source = Some((path, source));
-                        w.error = None;
-                        w.image.replace(Arc::new(image))
+                        p.source = Some((path, source));
+                        p.error = None;
+                        p.image.replace(Arc::new(image))
                     }
                     Err(e) => {
                         tracing::warn!(path = %path.display(), "cannot load wallpaper: {e:#}");
-                        w.source = None;
-                        w.error = Some(format!("{e:#}"));
-                        w.image.take()
+                        p.source = None;
+                        p.error = Some(format!("{e:#}"));
+                        p.image.take()
                     }
                 }
             });
@@ -127,8 +170,9 @@ fn sync(cx: &mut App) {
     });
     cx.update_global(|w: &mut Wallpaper, _| {
         // The previous image stays on screen until the new one is ready.
-        w.wanted = wanted;
-        w._task = Some(task);
+        let p = w.slots.entry(slot).or_default();
+        p.wanted = wanted;
+        p._task = Some(task);
     });
 }
 

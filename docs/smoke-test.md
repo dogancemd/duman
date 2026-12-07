@@ -166,6 +166,44 @@ Split panes:
     it is kept, and `settings.json` lists only that action under
     `keybindings`.
 
+### Shells (profiles)
+
+58. Click `▾` next to `+` → a menu lists PowerShell (default), Windows
+    PowerShell, Command Prompt and each WSL distribution (not
+    docker-desktop), numbered 1–9. Click *Command Prompt* → a new tab shows
+    the `C:\...>` prompt and is labelled *Command Prompt*; `dir` and
+    `echo %PATH%` work, and there is no input editor (keys go straight in).
+59. Ctrl+Shift+Space → the menu opens at the top-left of the terminal with
+    the first row highlighted; Down/Up move, Enter opens; Esc closes it.
+    Open it again and press the WSL distribution's digit → a Linux shell
+    starts in the Linux home (`pwd` → `/home/<user>`).
+60. In a PowerShell tab, `cd C:\Windows`, then open a WSL tab from the menu
+    → `pwd` shows `/mnt/c/Windows`. Ctrl+Shift+D in the WSL tab → the new
+    pane is WSL too.
+61. Settings → *Profiles* → *Command Prompt* → *Make default* →
+    Ctrl+Shift+T and `+` now open Command Prompt, and the menu marks it
+    *(default)*. Restart → still the default.
+62. Vertical layout: the *New tab* row ends in a `▾` that opens the same
+    menu; collapsed rail: right-click `+` opens it.
+63. Settings → *Profiles* → *Defaults* shows font, size, cursor, palette and
+    wallpaper; change the palette → every open tab changes.
+64. Select *Ubuntu* → set its palette to Dracula and its font size to 18 →
+    only Ubuntu tabs change, live; *Default* on each puts them back.
+65. Ubuntu → Wallpaper *Own picture…* → pick a picture → Ubuntu tabs show
+    it, PowerShell tabs keep the default one (or none). Ctrl+Shift+D in an
+    Ubuntu tab → one picture spans both panes (they share a profile).
+66. *+ New profile* → a profile named *New profile* is selected. Type a
+    name, press Enter → the list and the new-tab menu show it. Click
+    *Custom*, enter `C:\Program Files\Git\bin\bash.exe` (or *Browse…*) and
+    `-i -l` → the menu opens Git Bash. Esc in a box with an unsaved edit
+    puts the old text back; Esc in an unchanged box closes settings.
+67. *Move up* / *Move down* change the menu order and digits; *Duplicate*
+    adds "<name> copy" below; *Delete* removes it (not offered for the last
+    profile). Restart → everything kept; `settings.json` has a `profiles`
+    list with `shell` and `appearance` entries.
+68. Ctrl+Shift+K in a tab whose profile sets its own cursor switches that
+    profile's cursor; in other tabs it switches the default one.
+
 | Date | Windows build | GPU | Scale | Steps passed | Notes |
 |---|---|---|---|---|---|
 | 2026-12-03 | 10.0.26300 (Win 11 Home) | Intel (D3D11.1) | not recorded | 1–5, 8 (user-reported); 11 partly: window closed and app exited, stray-process check not run | Debug build. 6, 7, 9, 10, 12 not yet run/reported. Debug-only `0x887A002D` DXGI debug-layer message is expected (ADR 0001, finding 7). |

@@ -1429,6 +1429,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-segmentation",
  "unicode-width",
+ "windows-registry 0.5.3",
 ]
 
 [[package]]

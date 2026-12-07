@@ -7,18 +7,15 @@ use std::path::PathBuf;
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
 
+use crate::appearance::Appearance;
 use crate::keybindings::Keybindings;
-use crate::palette::ColorPalette;
+use crate::profiles::{self, Profile, Shell};
 
-pub const MIN_FONT_SIZE: f32 = 8.;
-pub const MAX_FONT_SIZE: f32 = 32.;
 pub const MIN_SCROLLBACK: usize = 1_000;
 pub const MAX_SCROLLBACK: usize = 100_000;
 pub const MIN_SIDEBAR_WIDTH: f32 = 120.;
 pub const MAX_SIDEBAR_WIDTH: f32 = 600.;
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 210.;
-pub const DEFAULT_BACKGROUND_TINT: u8 = 85;
-pub const MAX_BACKGROUND_BLUR: u8 = 40;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,23 +75,19 @@ pub struct Settings {
     /// Vertical layout: sidebar width in logical pixels (drag its edge).
     pub sidebar_width: f32,
     pub new_tab_directory: NewTabDirectory,
-    /// `None` picks the first installed of Cascadia Mono, Consolas, ...
-    pub font_family: Option<String>,
-    pub font_size: f32,
-    /// Applies live; programs (e.g. editors) can still pick their own.
-    pub cursor_style: TextCursorStyle,
+    /// Id of the profile new tabs run; `None` = the first one.
+    pub default_profile: Option<String>,
+    /// The profiles; empty = the shells found on this PC (see
+    /// [`Settings::profiles_mut`]).
+    pub profiles: Vec<Profile>,
+    /// Font, colors and wallpaper of every profile that does not change
+    /// them. Kept at the top level of the file.
+    #[serde(flatten)]
+    pub appearance: Appearance,
     /// Warp-style command editor for PowerShell (new tabs).
     pub input_editor: bool,
     /// Lines of scrollback per tab (new tabs).
     pub scrollback_lines: usize,
-    /// Terminal colors (applies live; programs can still override them).
-    pub color_palette: ColorPalette,
-    /// Picture shown behind the terminal text.
-    pub background_image: Option<PathBuf>,
-    /// Opacity, in percent, of the palette background drawn over the image.
-    pub background_tint: u8,
-    /// Gaussian blur radius of the image, in pixels.
-    pub background_blur: u8,
     /// Shortcuts changed from their defaults.
     pub keybindings: Keybindings,
 }
@@ -106,15 +99,11 @@ impl Default for Settings {
             sidebar_visible: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             new_tab_directory: NewTabDirectory::default(),
-            font_family: None,
-            font_size: 14.,
-            cursor_style: TextCursorStyle::default(),
+            default_profile: None,
+            profiles: Vec::new(),
+            appearance: Appearance::default(),
             input_editor: true,
             scrollback_lines: 10_000,
-            color_palette: ColorPalette::default(),
-            background_image: None,
-            background_tint: DEFAULT_BACKGROUND_TINT,
-            background_blur: 0,
             keybindings: Keybindings::default(),
         }
     }
@@ -170,22 +159,39 @@ impl Settings {
         serde_json::from_str::<Self>(text).map(Self::sanitized)
     }
 
-    /// Clamp values a hand-edited file may have out of range.
+    /// Clamp values a hand-edited file may have out of range, and give
+    /// every profile a name and a unique id.
     pub fn sanitized(mut self) -> Self {
-        self.font_size = if self.font_size.is_finite() {
-            self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
-        } else {
-            Self::default().font_size
-        };
+        self.appearance = self.appearance.sanitized();
         self.scrollback_lines = self.scrollback_lines.clamp(MIN_SCROLLBACK, MAX_SCROLLBACK);
         self.sidebar_width = clamp_sidebar_width(self.sidebar_width);
-        self.font_family = self
-            .font_family
-            .map(|f| f.trim().to_owned())
-            .filter(|f| !f.is_empty());
-        self.background_image = self.background_image.filter(|p| !p.as_os_str().is_empty());
-        self.background_tint = self.background_tint.min(100);
-        self.background_blur = self.background_blur.min(MAX_BACKGROUND_BLUR);
+        self.default_profile = self
+            .default_profile
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty());
+        self.profiles.retain(|p| {
+            let ok =
+                !matches!(&p.shell, Shell::Custom { command, .. } if command.trim().is_empty());
+            if !ok {
+                tracing::warn!(?p, "ignoring a custom profile without a command");
+            }
+            ok
+        });
+        let mut ids: Vec<String> = Vec::with_capacity(self.profiles.len());
+        for p in &mut self.profiles {
+            p.name = p.name.trim().to_owned();
+            if p.name.is_empty() {
+                p.name = "Profile".into();
+            }
+            let base = if p.id.trim().is_empty() {
+                profiles::slug(&p.name)
+            } else {
+                p.id.trim().to_owned()
+            };
+            p.id = profiles::unique_id(&base, |id| ids.iter().any(|t| t == id));
+            ids.push(p.id.clone());
+            p.appearance = std::mem::take(&mut p.appearance).sanitized();
+        }
         self
     }
 
@@ -200,6 +206,47 @@ impl Settings {
         std::fs::write(&tmp, serde_json::to_string_pretty(self)? + "\n")?;
         std::fs::rename(&tmp, &path)?;
         Ok(path)
+    }
+
+    /// Every profile, in menu order.
+    pub fn all_profiles(&self) -> &[Profile] {
+        if self.profiles.is_empty() {
+            profiles::detected()
+        } else {
+            &self.profiles
+        }
+    }
+
+    /// The profiles, to edit. The first edit turns the found shells into
+    /// the user's own list (and stops new ones being added by themselves).
+    pub fn profiles_mut(&mut self) -> &mut Vec<Profile> {
+        if self.profiles.is_empty() {
+            self.profiles = profiles::detected().to_vec();
+        }
+        &mut self.profiles
+    }
+
+    pub fn profile(&self, id: &str) -> Option<&Profile> {
+        self.all_profiles().iter().find(|p| p.id == id)
+    }
+
+    pub fn profile_mut(&mut self, id: &str) -> Option<&mut Profile> {
+        self.profiles_mut().iter_mut().find(|p| p.id == id)
+    }
+
+    /// The profile new tabs run.
+    pub fn default_profile(&self) -> Profile {
+        profiles::pick(self.all_profiles(), self.default_profile.as_deref())
+            .cloned()
+            .unwrap_or_else(|| Profile::new("cmd", "Command Prompt", Shell::Cmd))
+    }
+
+    /// How terminals of profile `id` look (the defaults for an unknown id).
+    pub fn appearance_for(&self, id: &str) -> Appearance {
+        match self.profile(id) {
+            Some(p) => self.appearance.with(&p.appearance),
+            None => self.appearance.clone(),
+        }
     }
 
     pub fn get(cx: &App) -> &Self {
@@ -224,17 +271,33 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::appearance::{AppearanceOverrides, MAX_BACKGROUND_BLUR, MAX_FONT_SIZE};
+    use crate::palette::ColorPalette;
 
     #[test]
     fn missing_and_unknown_keys() {
         let s = Settings::parse(r#"{ "tab_layout": "vertical", "future_option": 1 }"#).unwrap();
         assert_eq!(s.tab_layout, TabLayout::Vertical);
-        assert_eq!(s.font_size, 14.);
-        assert_eq!(s.cursor_style, TextCursorStyle::Block);
+        assert_eq!(s.appearance.font_size, 14.);
+        assert_eq!(s.appearance.cursor_style, TextCursorStyle::Block);
         assert!(s.input_editor);
         let s = Settings::parse(r#"{ "cursor_style": "bar" }"#).unwrap();
-        assert_eq!(s.cursor_style, TextCursorStyle::Bar);
-        assert_eq!(s.cursor_style.toggled(), TextCursorStyle::Block);
+        assert_eq!(s.appearance.cursor_style, TextCursorStyle::Bar);
+        assert_eq!(s.appearance.cursor_style.toggled(), TextCursorStyle::Block);
+    }
+
+    #[test]
+    fn appearance_keys_stay_at_the_top_level() {
+        let s = Settings::parse(
+            r#"{ "font_family": "Hack", "color_palette": "nord", "background_tint": 60 }"#,
+        )
+        .unwrap();
+        assert_eq!(s.appearance.font_family.as_deref(), Some("Hack"));
+        assert_eq!(s.appearance.color_palette, ColorPalette::Nord);
+        assert_eq!(s.appearance.background_tint, 60);
+        let json: serde_json::Value = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["font_family"], "Hack");
+        assert!(json.get("appearance").is_none());
     }
 
     #[test]
@@ -242,17 +305,17 @@ mod tests {
         let s =
             Settings::parse(r#"{ "font_size": 200, "scrollback_lines": 5, "font_family": "  " }"#)
                 .unwrap();
-        assert_eq!(s.font_size, MAX_FONT_SIZE);
+        assert_eq!(s.appearance.font_size, MAX_FONT_SIZE);
         assert_eq!(s.scrollback_lines, MIN_SCROLLBACK);
-        assert_eq!(s.font_family, None);
+        assert_eq!(s.appearance.font_family, None);
 
         let s = Settings::parse(
             r#"{ "background_tint": 250, "background_blur": 99, "background_image": "" }"#,
         )
         .unwrap();
-        assert_eq!(s.background_tint, 100);
-        assert_eq!(s.background_blur, MAX_BACKGROUND_BLUR);
-        assert_eq!(s.background_image, None);
+        assert_eq!(s.appearance.background_tint, 100);
+        assert_eq!(s.appearance.background_blur, MAX_BACKGROUND_BLUR);
+        assert_eq!(s.appearance.background_image, None);
 
         let s = Settings::parse(r#"{ "sidebar_width": 9999 }"#).unwrap();
         assert_eq!(s.sidebar_width, MAX_SIDEBAR_WIDTH);
@@ -262,21 +325,70 @@ mod tests {
     }
 
     #[test]
+    fn profiles_get_names_and_unique_ids() {
+        let s = Settings::parse(
+            r#"{ "default_profile": " ", "profiles": [
+                { "name": "My Shell", "shell": { "type": "cmd" } },
+                { "name": "my shell", "shell": { "type": "cmd" } },
+                { "id": "x", "name": " ", "shell": { "type": "powershell" } },
+                { "name": "no command", "shell": { "type": "custom", "command": " " } } ] }"#,
+        )
+        .unwrap();
+        assert_eq!(s.default_profile, None);
+        let ids: Vec<_> = s.profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["my-shell", "my-shell-2", "x"]);
+        assert_eq!(s.profiles[2].name, "Profile");
+        assert_eq!(s.all_profiles().len(), 3);
+    }
+
+    #[test]
+    fn found_shells_until_the_list_is_edited() {
+        let mut s = Settings::default();
+        assert!(s.profiles.is_empty());
+        assert_eq!(s.all_profiles(), profiles::detected());
+        let first = s.default_profile();
+        assert_eq!(first.id, profiles::detected()[0].id);
+
+        s.profile_mut(&first.id).unwrap().appearance.font_size = Some(20.);
+        assert_eq!(s.profiles.len(), profiles::detected().len());
+        assert_eq!(s.appearance_for(&first.id).font_size, 20.);
+        assert_eq!(s.appearance_for("unknown").font_size, 14.);
+    }
+
+    #[test]
     fn round_trip() {
         let s = Settings {
             tab_layout: TabLayout::Vertical,
             sidebar_visible: false,
             sidebar_width: 300.,
             new_tab_directory: NewTabDirectory::Home,
-            font_family: Some("Consolas".into()),
-            font_size: 16.,
-            cursor_style: TextCursorStyle::Bar,
+            default_profile: Some("git-bash".into()),
+            profiles: vec![Profile {
+                directory: Some("~".into()),
+                appearance: AppearanceOverrides {
+                    color_palette: Some(ColorPalette::Dracula),
+                    ..Default::default()
+                },
+                ..Profile::new(
+                    "git-bash",
+                    "Git Bash",
+                    Shell::Custom {
+                        command: r"C:\Program Files\Git\bin\bash.exe".into(),
+                        args: vec!["-i".into(), "-l".into()],
+                    },
+                )
+            }],
+            appearance: Appearance {
+                font_family: Some("Consolas".into()),
+                font_size: 16.,
+                cursor_style: TextCursorStyle::Bar,
+                color_palette: ColorPalette::Nord,
+                background_image: Some(PathBuf::from(r"C:\Pictures\wall.jpg")),
+                background_tint: 70,
+                background_blur: 8,
+            },
             input_editor: false,
             scrollback_lines: 50_000,
-            color_palette: ColorPalette::Nord,
-            background_image: Some(PathBuf::from(r"C:\Pictures\wall.jpg")),
-            background_tint: 70,
-            background_blur: 8,
             keybindings: {
                 use crate::keybindings::{Action, KeyChord};
                 let mut k = Keybindings::default();

@@ -72,6 +72,7 @@ actions! {
     ToggleCursorStyle = "toggle_cursor_style", General, "Switch between block and line cursor", ["ctrl+shift+k"];
 
     NewTab = "new_tab", Tabs, "New tab", ["ctrl+shift+t"];
+    NewTabMenu = "new_tab_menu", Tabs, "New tab with another shell (menu)", ["ctrl+shift+space"];
     ClosePane = "close_pane", Tabs, "Close pane (or tab)", ["ctrl+shift+w"];
     NextTab = "next_tab", Tabs, "Next tab", ["ctrl+tab"];
     PrevTab = "previous_tab", Tabs, "Previous tab", ["ctrl+shift+tab"];

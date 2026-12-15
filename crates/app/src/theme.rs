@@ -31,6 +31,17 @@ pub fn accent_text() -> Hsla {
     rgb(0xffffff).into()
 }
 
+/// Git file states in the status bar.
+pub fn git_staged() -> Hsla {
+    rgb(0x6cc070).into()
+}
+pub fn git_modified() -> Hsla {
+    rgb(0xd7a94b).into()
+}
+pub fn git_conflicted() -> Hsla {
+    rgb(0xe06c6c).into()
+}
+
 /// Family with the symbols used as icons (gear), present on all Windows
 /// versions; the UI font may lack them.
 pub const SYMBOL_FONT: &str = "Segoe UI Symbol";

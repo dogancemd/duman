@@ -83,6 +83,10 @@ pub enum SessionCommand {
 pub enum SessionEvent {
     TitleChanged(String),
     DirectoryChanged(String),
+    /// The integrated shell showed a new prompt: a command finished (or the
+    /// shell started). Things a command may have changed, such as the git
+    /// branch, can be re-read now.
+    PromptShown,
     Bell,
     /// Selected text to place on the clipboard (reply to `Copy`).
     CopyText(String),
@@ -406,7 +410,7 @@ impl Worker {
                 // Anything typed while the last command ran is now in the
                 // shell's line editor; move it into ours.
                 self.write_pty(TYPEAHEAD_REQUEST.to_vec());
-                return;
+                SessionEvent::PromptShown
             }
             ShellMessage::History(path) => SessionEvent::ShellHistory(path),
             ShellMessage::Typeahead(text) if text.is_empty() => return,

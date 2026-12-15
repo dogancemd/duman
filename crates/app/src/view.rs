@@ -89,6 +89,8 @@ pub fn paste_needs_confirmation(text: &str, bracketed: bool) -> bool {
 pub enum TerminalViewEvent {
     /// The tab label may have changed (title or directory).
     TitleChanged,
+    /// The git state of the working directory changed.
+    GitChanged,
     /// The shell exited; the tab should close.
     Exited,
     /// Right-click (Shift+right-click while an application reports the
@@ -103,6 +105,11 @@ pub struct TerminalView {
     title: Option<String>,
     /// Working directory the shell last reported (OSC 7).
     cwd: Option<PathBuf>,
+    /// Git state of `cwd`, `None` outside a repository.
+    git: Option<crate::git::GitStatus>,
+    /// A `git status` is running; `git_stale` asks for another after it.
+    git_probe: Option<Task<()>>,
+    git_stale: bool,
     /// The shell this terminal runs (splits of it run the same).
     profile: Profile,
     /// Directory to start the shell in.
@@ -194,7 +201,14 @@ impl TerminalView {
         .detach();
 
         let subscriptions = vec![
-            cx.observe_window_activation(window, |v, window, _| v.sync_focus(window)),
+            cx.observe_window_activation(window, |v, window, cx| {
+                v.sync_focus(window);
+                // Back from another app, which may have committed or
+                // switched branches.
+                if window.is_window_active() {
+                    v.refresh_git(cx);
+                }
+            }),
             cx.on_focus(&focus_handle, window, |v, window, _| v.sync_focus(window)),
             cx.on_blur(&focus_handle, window, |v, window, _| v.sync_focus(window)),
             cx.observe_global_in::<Settings>(window, Self::apply_settings),
@@ -206,6 +220,9 @@ impl TerminalView {
             session: None,
             title: None,
             cwd: None,
+            git: None,
+            git_probe: None,
+            git_stale: false,
             profile,
             start_cwd,
             snapshot: None,
@@ -346,6 +363,59 @@ impl TerminalView {
         self.cwd.as_deref()
     }
 
+    pub fn git(&self) -> Option<&crate::git::GitStatus> {
+        self.git.as_ref()
+    }
+
+    /// Re-read the git state of the working directory in the background.
+    pub fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        if self.git_probe.is_some() {
+            self.git_stale = true;
+            return;
+        }
+        let Some(dir) = self.cwd.clone() else {
+            if self.git.take().is_some() {
+                cx.emit(TerminalViewEvent::GitChanged);
+            }
+            return;
+        };
+        self.git_stale = false;
+        let probe = cx.background_spawn(async move { crate::git::probe(&dir) });
+        self.git_probe = Some(cx.spawn(async move |this, cx| {
+            let status = probe.await;
+            tracing::debug!(?status, "git probe");
+            let _ = this.update(cx, |view, cx| {
+                view.git_probe = None;
+                // A newer request (another directory, say) outdates this one.
+                if !view.git_stale && view.git != status {
+                    view.git = status;
+                    cx.emit(TerminalViewEvent::GitChanged);
+                }
+                if view.git_stale {
+                    view.refresh_git(cx);
+                }
+            });
+        }));
+    }
+
+    /// Whether [`Self::suggest_command`] can put a command at the prompt:
+    /// the shell is idle and nothing is typed.
+    pub fn can_suggest_command(&self) -> bool {
+        self.editor_active() && self.editor.text().is_empty()
+    }
+
+    /// Type `command` at the idle prompt for the user to finish and run,
+    /// with the caret `back` bytes before its end.
+    pub fn suggest_command(&mut self, command: &str, back: usize, cx: &mut Context<Self>) {
+        if !self.can_suggest_command() {
+            return;
+        }
+        self.editor.insert(command);
+        self.editor.click(command.len().saturating_sub(back), false);
+        self.reveal_prompt();
+        cx.notify();
+    }
+
     pub fn profile(&self) -> &Profile {
         &self.profile
     }
@@ -424,7 +494,10 @@ impl TerminalView {
                 SessionEvent::DirectoryChanged(dir) => {
                     self.cwd = parse_directory(&dir);
                     cx.emit(TerminalViewEvent::TitleChanged);
+                    self.refresh_git(cx);
                 }
+                // A command may have switched branches or changed files.
+                SessionEvent::PromptShown => self.refresh_git(cx),
                 SessionEvent::CommandNames(list) => {
                     let path = self.editor.commands.apply(&list);
                     self.list_path(path, cx);

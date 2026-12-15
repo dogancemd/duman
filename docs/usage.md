@@ -135,6 +135,45 @@ Shell types are `powershell`, `windows_powershell`, `cmd`, `wsl` (optional
 or `{ "image": "C:\\path\\to\\picture.jpg" }`. `id` is filled in when
 missing; `default_profile` takes an id or a name.
 
+## Git
+
+When the focused pane's folder is inside a git repository, a status bar
+under the terminal shows:
+
+| Part | Meaning |
+|---|---|
+| `⎇ main` | The branch (`HEAD 1a2b3c4` when detached) |
+| `↑2 ↓1` | Commits ahead of / behind the upstream branch |
+| `N stashed` | Entries in the stash |
+| `!1 +3 ~2 ?1` | Files with conflicts, staged, modified, untracked; `✓` when there is nothing to commit |
+| right side | The folder, relative to the repository (`repo/sub/dir`) |
+
+Hover over the branch for the same in words (and the upstream's name). The
+bar refreshes after every command, when the folder changes and when the
+window becomes active again, so a branch switched or a commit made in
+another program shows up. Git runs in the background (`git status`, without
+taking the index lock); without git on `PATH` only the branch name is shown,
+read from `.git/HEAD`.
+
+**Switching branches.** Click the branch to list the local branches, most
+recently committed first, with the age of their last commit, then the
+remote branches that no local branch tracks. Click one to switch to it
+(`git switch`; a remote branch gets a local branch that tracks it). Esc or a
+click outside closes the list.
+
+When uncommitted changes would be overwritten, git refuses and the list
+shows its message with these choices:
+
+| Button | What it does |
+|---|---|
+| Stash & switch | `git stash push --include-untracked`, then switch. The changes stay in the stash; `git stash pop` brings them back. If the switch still fails, they are restored at once. |
+| Bring changes | `git switch --merge`: carry the changes over, merged into the other branch's files. Edits that overlap become conflicts to resolve. |
+| Commit… | Close the list and type `git commit -am ""` at the prompt, with the caret in the message. Only tracked files are committed. Shown when the prompt is idle and empty. |
+| Cancel | Stay on the current branch. |
+
+The bar needs to know the pane's folder, which only PowerShell tabs report
+(see [Tabs](#tabs)); Command Prompt and WSL tabs show no bar.
+
 ## Settings
 
 Settings open in place of the terminal and take effect as you click; there
@@ -234,6 +273,8 @@ bracketed paste. Focus changes are reported to programs that ask (mode 1004).
   they ran). While a pane is being resized, the shell is told the new size
   only once it has stayed the same for 150 ms, because each ConPTY resize
   reflows its buffer and can smear colored backgrounds.
+- Git: the status bar follows PowerShell tabs only, and there is no setting
+  to hide it.
 - Input editor: PowerShell only; no Ctrl+R history search yet; no syntax
   colors. Characters outside the console code page (e.g. `✓`) are echoed in
   the scrollback as PSReadLine draws them (best-fit substitutes) unless the

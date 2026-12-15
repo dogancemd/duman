@@ -7,6 +7,7 @@
 mod appearance;
 mod editor;
 mod element;
+mod git;
 mod keybindings;
 mod keys;
 mod palette;

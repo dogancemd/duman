@@ -26,6 +26,10 @@ day. It is written in Rust and renders on the GPU.
   (click to place the caret, select, copy/paste, undo, multi-line), with
   PowerShell completion and history. Programs like `vim` or `ssh` still get
   raw keys.
+- **Git status bar**: inside a repository, the bar under the terminal shows
+  the branch, ahead/behind counts, changed files and stashes. Click the
+  branch to list the other branches and switch to one; when local changes
+  are in the way, stash them, bring them along or commit first.
 - **Mouse and clipboard**: selection (including rectangular), mouse
   reporting, bracketed paste.
 - **Settings page** with live preview: color themes (Tokyo Night, Dracula,

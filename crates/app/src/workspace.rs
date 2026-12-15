@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::element::rgb_to_hsla;
+use crate::git::{Branch, Head, SwitchError, SwitchMode};
 use crate::keybindings::Action;
 use crate::panes::{Axis, Direction, Divider, Node, PaneId};
 use crate::profiles::Profile;
@@ -26,11 +27,14 @@ type PaneWallpapers = std::collections::HashMap<PaneId, std::sync::Arc<gpui::Ren
 use gpui::{
     AnyElement, AnyView, App, Bounds, ClickEvent, Context, CursorStyle, Div, ElementId, Entity,
     Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, Render, ScrollWheelEvent, SharedString, Stateful, Subscription, Window,
-    anchored, canvas, div, prelude::*, px, relative,
+    Pixels, Point, Render, ScrollWheelEvent, SharedString, Stateful, Subscription, Task, Window,
+    anchored, canvas, div, point, prelude::*, px, relative,
 };
 
 const TAB_BAR_HEIGHT: f32 = 34.;
+const STATUS_BAR_HEIGHT: f32 = 24.;
+/// U+2387 ALTERNATIVE KEY SYMBOL, the usual stand-in for a branch icon.
+const BRANCH: &str = "\u{2387}";
 const TAB_MIN_WIDTH: f32 = 90.;
 const TAB_MAX_WIDTH: f32 = 220.;
 /// Terminal width kept free when the sidebar is dragged wide.
@@ -192,6 +196,22 @@ fn profile_rows(profiles: &[Profile], default_id: &str) -> Vec<MenuRow> {
         .collect()
 }
 
+/// The branch list above the status bar.
+struct BranchMenu {
+    /// Bottom-left corner, just above the branch name.
+    position: Point<Pixels>,
+    /// `None` while git runs.
+    branches: Option<Result<Vec<Branch>, String>>,
+    /// The terminal whose repository is listed, and its directory.
+    view: Entity<TerminalView>,
+    dir: std::path::PathBuf,
+    /// The branch being checked out (clicks wait for it).
+    switching: Option<usize>,
+    /// The branch that could not be checked out, and why.
+    failed: Option<(usize, SwitchError)>,
+    _load: Task<()>,
+}
+
 /// The sidebar edge is being dragged.
 #[derive(Clone, Copy, Debug)]
 struct SidebarDrag {
@@ -285,6 +305,8 @@ pub struct Workspace {
     split_drag: Option<SplitDrag>,
     /// Open right-click menu.
     context_menu: Option<ContextMenu>,
+    /// Open list of branches, from the status bar.
+    branch_menu: Option<BranchMenu>,
     /// Where the last frame drew the active tab's panes (divider drags).
     pane_area: Rc<Cell<Option<Bounds<Pixels>>>>,
     _observe_settings: Subscription,
@@ -300,6 +322,7 @@ impl Workspace {
             sidebar_drag: None,
             split_drag: None,
             context_menu: None,
+            branch_menu: None,
             pane_area: Rc::default(),
             _observe_settings: cx.observe_global::<Settings>(|_, cx| cx.notify()),
         };
@@ -545,7 +568,7 @@ impl Workspace {
             return;
         };
         match event {
-            TerminalViewEvent::TitleChanged => {
+            TerminalViewEvent::TitleChanged | TerminalViewEvent::GitChanged => {
                 // Only tab labels follow the shell; the window title stays
                 // "duman".
                 cx.notify();
@@ -676,7 +699,7 @@ impl Workspace {
             return;
         }
         // Any other key closes the menu; Escape does nothing else.
-        if self.context_menu.take().is_some() {
+        if self.context_menu.take().is_some() || self.branch_menu.take().is_some() {
             cx.notify();
             if k.key == "escape" {
                 cx.stop_propagation();
@@ -1281,6 +1304,477 @@ impl Workspace {
     }
 }
 
+/// The status bar.
+impl Workspace {
+    /// The focused terminal's git branch, upstream distance and changed
+    /// files, under the panes. Only shown inside a git working tree.
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let view = self.active_view()?.read(cx);
+        let git = view.git()?;
+        let location = git.location(view.cwd()?);
+        let mut tip = match &git.head {
+            Head::Branch(b) => format!("On branch {b}"),
+            Head::Detached(c) => format!("HEAD detached at {c}"),
+            Head::Unborn(b) => format!("On branch {b}, no commits yet"),
+        };
+        match &git.upstream {
+            Some(up) => {
+                tip += &format!("\nTracking {up}");
+                let mut distance = Vec::new();
+                if git.ahead > 0 {
+                    distance.push(format!("{} ahead", git.ahead));
+                }
+                if git.behind > 0 {
+                    distance.push(format!("{} behind", git.behind));
+                }
+                tip += &match distance.is_empty() {
+                    true => ", up to date".to_owned(),
+                    false => format!(", {}", distance.join(", ")),
+                };
+            }
+            None if matches!(git.head, Head::Branch(_)) => tip += "\nNo upstream branch",
+            None => {}
+        }
+
+        let head = match &git.head {
+            Head::Detached(c) => format!("HEAD {c}"),
+            h => h.name().to_owned(),
+        };
+        let mut left = div()
+            .id("git-status")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(theme::text())
+                    .child(div().font_family(theme::SYMBOL_FONT).child(BRANCH))
+                    .child(head),
+            );
+        let count = |n: u32, sign: &str, color: Hsla| {
+            (n > 0).then(|| {
+                div()
+                    .flex_shrink_0()
+                    .text_color(color)
+                    .child(format!("{sign}{n}"))
+            })
+        };
+        left = left
+            .children(count(git.ahead, "\u{2191}", theme::text()))
+            .children(count(git.behind, "\u{2193}", theme::text()));
+        if git.stashes > 0 {
+            tip += &format!(
+                "\n{} in the stash",
+                match git.stashes {
+                    1 => "1 entry".to_owned(),
+                    n => format!("{n} entries"),
+                }
+            );
+            left = left.child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(theme::text_muted())
+                    .child(format!("{} stashed", git.stashes)),
+            );
+        }
+        if let Some(c) = git.changes {
+            if c.is_clean() {
+                tip += "\nNothing to commit";
+                left = left.child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(theme::SYMBOL_FONT)
+                        .text_color(theme::git_staged())
+                        .child("\u{2713}"),
+                );
+            } else {
+                let words: Vec<_> = [
+                    (c.conflicted, "conflicted"),
+                    (c.staged, "staged"),
+                    (c.modified, "modified"),
+                    (c.untracked, "untracked"),
+                ]
+                .into_iter()
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, w)| format!("{n} {w}"))
+                .collect();
+                tip += &format!("\n{}", words.join(", "));
+                left = left
+                    .children(count(c.conflicted, "!", theme::git_conflicted()))
+                    .children(count(c.staged, "+", theme::git_staged()))
+                    .children(count(c.modified, "~", theme::git_modified()))
+                    .children(count(c.untracked, "?", theme::text_muted()));
+            }
+        }
+        let tip: SharedString = (tip + "\n\nClick to list or switch branches").into();
+        let left = left
+            .h_full()
+            .px_2()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::hover()))
+            .when(self.branch_menu.is_some(), |d| d.bg(theme::pressed()))
+            .tooltip(move |_, cx| Tooltip::view(tip.clone(), cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_branch_menu(e.position.x, window, cx);
+                }),
+            );
+        Some(
+            div()
+                .id("status-bar")
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_4()
+                .h(px(STATUS_BAR_HEIGHT))
+                .pl_1()
+                .pr_3()
+                .bg(theme::chrome_bg())
+                .border_t_1()
+                .border_color(theme::border())
+                .text_color(theme::text_muted())
+                .child(left)
+                .child(div().flex_1())
+                .child(div().min_w_0().truncate().child(location)),
+        )
+    }
+}
+
+/// The branch list.
+impl Workspace {
+    /// List the focused terminal's branches above the status bar, near `x`.
+    fn open_branch_menu(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.active_view().cloned() else {
+            return;
+        };
+        let Some(dir) = view.read(cx).cwd().map(ToOwned::to_owned) else {
+            return;
+        };
+        self.context_menu = None;
+        let list = cx.background_spawn({
+            let dir = dir.clone();
+            async move { crate::git::list_branches(&dir) }
+        });
+        let load = cx.spawn(async move |this, cx| {
+            let branches = list.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(menu) = &mut this.branch_menu {
+                    menu.branches = Some(branches);
+                    cx.notify();
+                }
+            });
+        });
+        let bottom = window.viewport_size().height - px(STATUS_BAR_HEIGHT + 4.);
+        self.branch_menu = Some(BranchMenu {
+            position: point((x - px(24.)).max(px(4.)), bottom),
+            branches: None,
+            view,
+            dir,
+            switching: None,
+            failed: None,
+            _load: load,
+        });
+        cx.notify();
+    }
+
+    /// Check out the listed branch `index`; close the list when that worked,
+    /// else show git's message in it.
+    fn switch_branch(&mut self, index: usize, mode: SwitchMode, cx: &mut Context<Self>) {
+        let Some(menu) = &mut self.branch_menu else {
+            return;
+        };
+        let Some(Ok(branches)) = &menu.branches else {
+            return;
+        };
+        let Some(branch) = branches.get(index).cloned() else {
+            return;
+        };
+        if branch.current || menu.switching.is_some() {
+            return;
+        }
+        menu.switching = Some(index);
+        menu.failed = None;
+        let dir = menu.dir.clone();
+        let view = menu.view.clone();
+        let switch = cx.background_spawn(async move { crate::git::switch(&dir, &branch, mode) });
+        cx.spawn(async move |this, cx| {
+            let result = switch.await;
+            let _ = view.update(cx, |view, cx| view.refresh_git(cx));
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.branch_menu = None,
+                    Err(e) => {
+                        if let Some(menu) = &mut this.branch_menu {
+                            menu.switching = None;
+                            menu.failed = Some((index, e));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Close the list and type a commit command at the prompt, so the
+    /// changes that blocked the switch can be committed first.
+    fn commit_instead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.branch_menu.take() else {
+            return;
+        };
+        // `-a` takes tracked files only: untracked ones are often not meant
+        // for the repository.
+        menu.view.update(cx, |view, cx| {
+            view.suggest_command("git commit -am \"\"", 1, cx)
+        });
+        window.focus(menu.view.read(cx).focus_handle_ref());
+        cx.notify();
+    }
+
+    /// Git's reason a switch failed and, when local changes are in the way,
+    /// buttons to stash them, carry them over or commit them first.
+    fn render_switch_error(
+        &self,
+        menu: &BranchMenu,
+        index: usize,
+        error: &SwitchError,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let button = |id: &'static str, label: &'static str, tip: &'static str, primary: bool| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .h(px(24.))
+                .px_2()
+                .rounded_sm()
+                .border_1()
+                .cursor_pointer()
+                .when(primary, |d| {
+                    d.bg(theme::accent())
+                        .border_color(theme::accent())
+                        .text_color(theme::accent_text())
+                        .hover(|s| s.opacity(0.85))
+                })
+                .when(!primary, |d| {
+                    d.border_color(theme::border())
+                        .text_color(theme::text())
+                        .hover(|s| s.bg(theme::hover()))
+                })
+                .tooltip(move |_, cx| Tooltip::view(tip.into(), cx))
+                .child(label)
+        };
+        let busy = menu.switching.is_some();
+        let actions = (error.dirty && !busy).then(|| {
+            let stash = button(
+                "switch-stash",
+                "Stash & switch",
+                "Stash all changes, untracked files too, then switch.\n\
+                 Get them back later with git stash pop.",
+                true,
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.switch_branch(index, SwitchMode::Stash, cx)
+            }));
+            let carry = button(
+                "switch-merge",
+                "Bring changes",
+                "Switch and carry the changes over, merged into the other\n\
+                 branch's files. Overlapping edits become conflicts.",
+                false,
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.switch_branch(index, SwitchMode::Merge, cx)
+            }));
+            let commit = menu.view.read(cx).can_suggest_command().then(|| {
+                button(
+                    "switch-commit",
+                    "Commit\u{2026}",
+                    "Type a commit command for the changed tracked files at\n\
+                     the prompt; switch once it is committed.",
+                    false,
+                )
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.commit_instead(window, cx)),
+                )
+            });
+            let cancel = button("switch-cancel", "Cancel", "Stay on this branch", false).on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(menu) = &mut this.branch_menu {
+                        menu.failed = None;
+                        cx.notify();
+                    }
+                }),
+            );
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .pt_2()
+                .child(stash)
+                .child(carry)
+                .children(commit)
+                .child(cancel)
+        });
+        div()
+            .mt_1()
+            .px_3()
+            .py_2()
+            .max_w(px(480.))
+            .border_t_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .text_color(theme::git_conflicted())
+                    .child(error.message.clone()),
+            )
+            .children(actions)
+    }
+
+    fn close_branch_menu(&mut self, cx: &mut Context<Self>) {
+        if self.branch_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Local branches (the current one marked), then remote ones no local
+    /// branch tracks, each with the age of its last commit. A press outside
+    /// closes it.
+    fn render_branch_menu(&self, menu: &BranchMenu, cx: &mut Context<Self>) -> Stateful<Div> {
+        let heading = |text: &'static str| {
+            div()
+                .px_3()
+                .pt_1()
+                .pb_0p5()
+                .text_size(px(11.))
+                .text_color(theme::text_muted())
+                .child(text)
+        };
+        let busy = menu.switching.is_some();
+        let row = |i: usize, b: &Branch| {
+            let when = match menu.switching {
+                Some(s) if s == i => "Switching\u{2026}".to_owned(),
+                _ => b.when.clone(),
+            };
+            div()
+                .id(("branch", i))
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(24.))
+                .px_3()
+                .rounded_sm()
+                .when(b.current, |d| d.bg(theme::pressed()))
+                .when(!b.current && !busy, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(theme::hover()))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.switch_branch(i, SwitchMode::Plain, cx)
+                        }))
+                })
+                .child(
+                    div()
+                        .w(px(12.))
+                        .flex_shrink_0()
+                        .font_family(theme::SYMBOL_FONT)
+                        .text_color(theme::accent())
+                        .when(b.current, |d| d.child("\u{2713}")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(if b.remote {
+                            theme::text_muted()
+                        } else {
+                            theme::text()
+                        })
+                        .child(b.name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .pl_4()
+                        .text_color(theme::text_muted())
+                        .child(when),
+                )
+        };
+        let mut body: Vec<AnyElement> = Vec::new();
+        match &menu.branches {
+            None => body.push(heading("Loading branches\u{2026}").into_any_element()),
+            Some(Err(e)) => body.push(
+                div()
+                    .px_3()
+                    .py_1()
+                    .max_w(px(360.))
+                    .text_color(theme::git_conflicted())
+                    .child(e.clone())
+                    .into_any_element(),
+            ),
+            Some(Ok(branches)) => {
+                let (local, remote): (Vec<_>, Vec<_>) =
+                    branches.iter().enumerate().partition(|(_, b)| !b.remote);
+                body.push(heading("Branches").into_any_element());
+                body.extend(local.into_iter().map(|(i, b)| row(i, b).into_any_element()));
+                if !remote.is_empty() {
+                    body.push(heading("Remote").into_any_element());
+                    body.extend(
+                        remote
+                            .into_iter()
+                            .map(|(i, b)| row(i, b).into_any_element()),
+                    );
+                }
+                if let Some((i, e)) = &menu.failed {
+                    body.push(self.render_switch_error(menu, *i, e, cx).into_any_element());
+                }
+            }
+        }
+        let panel = div()
+            .id("branch-menu")
+            .occlude()
+            .min_w(px(260.))
+            .max_w(px(480.))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .p_1()
+            .flex()
+            .flex_col()
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .rounded_md()
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .children(body);
+        let close =
+            || cx.listener(|this: &mut Self, _: &MouseDownEvent, _, cx| this.close_branch_menu(cx));
+        div()
+            .id("branch-menu-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, close())
+            .on_mouse_down(MouseButton::Right, close())
+            .on_mouse_down(MouseButton::Middle, close())
+            .child(
+                anchored()
+                    .anchor(gpui::Corner::BottomLeft)
+                    .position(menu.position)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(panel),
+            )
+    }
+}
+
 /// Split panes.
 impl Workspace {
     /// The active tab's panes. Panes that show the same wallpaper share
@@ -1765,7 +2259,19 @@ impl Render for Workspace {
             Some(page) => page.view.clone().into_any_element(),
             None => self.render_panes(terminal_bg, cx).into_any_element(),
         };
-        let content = div().flex_1().min_w_0().min_h_0().child(content);
+        let status_bar = self
+            .settings
+            .is_none()
+            .then(|| self.render_status_bar(cx))
+            .flatten();
+        let content = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().child(content))
+            .children(status_bar);
         let root = div()
             .relative()
             .size_full()
@@ -1799,6 +2305,9 @@ impl Render for Workspace {
         })
         .when_some(self.context_menu, |d, menu| {
             d.child(self.render_context_menu(menu, cx))
+        })
+        .when_some(self.branch_menu.as_ref(), |d, menu| {
+            d.child(self.render_branch_menu(menu, cx))
         })
     }
 }

@@ -204,6 +204,26 @@ Split panes:
 68. Ctrl+Shift+K in a tab whose profile sets its own cursor switches that
     profile's cursor; in other tabs it switches the default one.
 
+### Git
+
+69. In a PowerShell tab, `cd` into a git repository → a bar under the
+    terminal shows `⎇ <branch>`, the changed-file counts (or `✓`) and the
+    folder on the right. `cd ~` (not a repository) → the bar disappears.
+    A Command Prompt tab shows no bar.
+70. In the repository, `git switch -c smoke-test` → the bar shows
+    `smoke-test` once the prompt returns. Create a file → `?1`; `git add` it
+    → `+1`. Switch to another app, run `git stash -u` there, come back → the
+    counts clear and `1 stashed` appears.
+71. Click the branch → a list opens above it with the current branch ticked
+    and the others below, each with an age; Esc closes it. Click another
+    branch → the list closes and the bar shows it.
+72. Edit a tracked file that differs between two branches, then click the
+    other branch → git's error lists the file, with *Stash & switch*,
+    *Bring changes*, *Commit…* and *Cancel*. *Commit…* → the prompt holds
+    `git commit -am ""` with the caret between the quotes. Retry with
+    *Stash & switch* → the switch goes through and `1 stashed` shows;
+    `git stash pop` brings the edit back.
+
 | Date | Windows build | GPU | Scale | Steps passed | Notes |
 |---|---|---|---|---|---|
 | 2026-12-03 | 10.0.26300 (Win 11 Home) | Intel (D3D11.1) | not recorded | 1–5, 8 (user-reported); 11 partly: window closed and app exited, stray-process check not run | Debug build. 6, 7, 9, 10, 12 not yet run/reported. Debug-only `0x887A002D` DXGI debug-layer message is expected (ADR 0001, finding 7). |
